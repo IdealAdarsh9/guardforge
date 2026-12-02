@@ -1,0 +1,5 @@
+{
+  "python_basics.md": {"public": true},
+  "firewalls.md": {"public": true},
+  "salaries_confidential.md": {"owner": "alice"}
+}

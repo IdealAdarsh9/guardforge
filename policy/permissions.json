@@ -1,0 +1,7 @@
+{
+  "users": {
+    "alice": ["notes.create"],
+    "bob": [],
+    "carol": ["approvals.decide"]
+  }
+}
