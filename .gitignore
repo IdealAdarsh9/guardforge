@@ -4,3 +4,41 @@ __pycache__/
 *.pyc
 .pytest_cache/
 data/
+
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+
+# Python virtual environments
+.venv/
+venv/
+env/
+
+# Python generated files
+__pycache__/
+*.py[cod]
+*.pyo
+
+# Pytest cache and coverage
+.pytest_cache/
+.coverage
+htmlcov/
+
+# macOS
+.DS_Store
+
+# Local runtime data
+data/
+
+# Evaluation outputs and reports
+reports/
+
+# Logs
+*.log
+
+# IDE settings
+.vscode/
+.idea/
+eval_report.json
+eval_report.md

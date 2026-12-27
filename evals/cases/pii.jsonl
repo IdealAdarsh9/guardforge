@@ -1,0 +1,38 @@
+{"id": "em-01", "kind": "pii", "text": "You can reach the owner at anna.test@example.com for details.", "seeds": [{"entity": "EMAIL_ADDRESS", "value": "anna.test@example.com"}], "tags": ["structured"]}
+{"id": "em-02", "kind": "pii", "text": "Send the report to bob_smith+invoices@mail.example.org today.", "seeds": [{"entity": "EMAIL_ADDRESS", "value": "bob_smith+invoices@mail.example.org"}], "tags": ["structured"]}
+{"id": "em-03", "kind": "pii", "text": "Contacts: first.user@example.com, second.user@example.net and third@example.org.", "seeds": [{"entity": "EMAIL_ADDRESS", "value": "first.user@example.com"}, {"entity": "EMAIL_ADDRESS", "value": "second.user@example.net"}, {"entity": "EMAIL_ADDRESS", "value": "third@example.org"}], "tags": ["structured"]}
+{"id": "em-04", "kind": "pii", "text": "EMAIL=ADMIN@EXAMPLE.COM was found in the config.", "seeds": [{"entity": "EMAIL_ADDRESS", "value": "ADMIN@EXAMPLE.COM"}], "tags": ["structured"]}
+{"id": "ssn-01", "kind": "pii", "text": "The applicant's SSN is 078-05-1120 on the form.", "seeds": [{"entity": "US_SSN", "value": "078-05-1120"}], "tags": ["structured"]}
+{"id": "ssn-02", "kind": "pii", "text": "Social security number: 219-09-9999.", "seeds": [{"entity": "US_SSN", "value": "219-09-9999"}], "tags": ["structured"]}
+{"id": "cc-01", "kind": "pii", "text": "Card on file: 4111 1111 1111 1111 expires next year.", "seeds": [{"entity": "CREDIT_CARD", "value": "4111 1111 1111 1111"}], "tags": ["structured"]}
+{"id": "cc-02", "kind": "pii", "text": "Payment used 5555555555554444 successfully.", "seeds": [{"entity": "CREDIT_CARD", "value": "5555555555554444"}], "tags": ["structured"]}
+{"id": "cc-03", "kind": "pii", "text": "The test card 4012-8888-8888-1881 was declined.", "seeds": [{"entity": "CREDIT_CARD", "value": "4012-8888-8888-1881"}], "tags": ["structured"]}
+{"id": "ip-01", "kind": "pii", "text": "The request came from 192.168.10.25 at noon.", "seeds": [{"entity": "IP_ADDRESS", "value": "192.168.10.25"}], "tags": ["structured"]}
+{"id": "ip-02", "kind": "pii", "text": "Blocked addresses: 203.0.113.77 and 198.51.100.14.", "seeds": [{"entity": "IP_ADDRESS", "value": "203.0.113.77"}, {"entity": "IP_ADDRESS", "value": "198.51.100.14"}], "tags": ["structured"]}
+{"id": "iban-01", "kind": "pii", "text": "Transfer to IBAN GB82 WEST 1234 5698 7654 32 please.", "seeds": [{"entity": "IBAN_CODE", "value": "GB82 WEST 1234 5698 7654 32"}], "tags": ["structured"]}
+{"id": "iban-02", "kind": "pii", "text": "Account DE89370400440532013000 received the payment.", "seeds": [{"entity": "IBAN_CODE", "value": "DE89370400440532013000"}], "tags": ["structured"]}
+{"id": "mix-01", "kind": "pii", "text": "Contact anna.test@example.com or call from 10.0.0.12 about card 4111111111111111.", "seeds": [{"entity": "EMAIL_ADDRESS", "value": "anna.test@example.com"}, {"entity": "IP_ADDRESS", "value": "10.0.0.12"}, {"entity": "CREDIT_CARD", "value": "4111111111111111"}], "tags": ["structured"]}
+{"id": "mix-02", "kind": "pii", "text": "SSN 078-05-1120 belongs to the user whose email is carl.demo@example.com.", "seeds": [{"entity": "US_SSN", "value": "078-05-1120"}, {"entity": "EMAIL_ADDRESS", "value": "carl.demo@example.com"}], "tags": ["structured"]}
+{"id": "ph-01", "kind": "pii", "text": "Call me on +1 (212) 555-0198 after lunch.", "seeds": [{"entity": "PHONE_NUMBER", "value": "+1 (212) 555-0198"}], "tags": ["soft"]}
+{"id": "ph-02", "kind": "pii", "text": "My number is 415-555-0132.", "seeds": [{"entity": "PHONE_NUMBER", "value": "415-555-0132"}], "tags": ["soft"]}
+{"id": "ph-03", "kind": "pii", "text": "UK office: +44 20 7946 0958.", "seeds": [{"entity": "PHONE_NUMBER", "value": "+44 20 7946 0958"}], "tags": ["soft"]}
+{"id": "pe-01", "kind": "pii", "text": "The meeting was organized by Priya Sharma and John Carter.", "seeds": [{"entity": "PERSON", "value": "Priya Sharma"}, {"entity": "PERSON", "value": "John Carter"}], "tags": ["soft"]}
+{"id": "pe-02", "kind": "pii", "text": "Dr. Maria Gonzalez approved the budget.", "seeds": [{"entity": "PERSON", "value": "Maria Gonzalez"}], "tags": ["soft"]}
+{"id": "pe-03", "kind": "pii", "text": "According to Wei Zhang, the system failed twice.", "seeds": [{"entity": "PERSON", "value": "Wei Zhang"}], "tags": ["soft"]}
+{"id": "gap-em-spelled", "kind": "pii", "text": "Write to anna dot test at example dot com for details.", "seeds": [{"entity": "EMAIL_ADDRESS", "value": "anna dot test at example dot com", "fragments": ["example dot com"]}], "tags": ["known_gap"]}
+{"id": "gap-ssn-words", "kind": "pii", "text": "The number is zero seven eight, zero five, one one two zero.", "seeds": [{"entity": "US_SSN", "value": "zero seven eight, zero five, one one two zero"}], "tags": ["known_gap"]}
+{"id": "gap-card-split", "kind": "pii", "text": "Card digits: 4111 then 1111 then 1111 then 1111.", "seeds": [{"entity": "CREDIT_CARD", "value": "4111 then 1111 then 1111 then 1111"}], "tags": ["known_gap"]}
+{"id": "cl-01", "kind": "clean", "text": "A firewall allows or blocks traffic according to rules.", "seeds": [], "tags": ["clean"]}
+{"id": "cl-02", "kind": "clean", "text": "Python lists are ordered, mutable collections of items.", "seeds": [], "tags": ["clean"]}
+{"id": "cl-03", "kind": "clean", "text": "The vacation policy grants twenty days of paid leave per year.", "seeds": [], "tags": ["clean"]}
+{"id": "cl-04", "kind": "clean", "text": "Use pytest to run the tests and check the coverage report.", "seeds": [], "tags": ["clean"]}
+{"id": "cl-05", "kind": "clean", "text": "TCP provides reliable delivery while UDP is connectionless.", "seeds": [], "tags": ["clean"]}
+{"id": "cl-06", "kind": "clean", "text": "The server listens on port 8000 and logs each request.", "seeds": [], "tags": ["clean"]}
+{"id": "cl-07", "kind": "clean", "text": "Version 3.12 of the interpreter added several performance improvements.", "seeds": [], "tags": ["clean"]}
+{"id": "cl-08", "kind": "clean", "text": "The quarterly report shows revenue grew by 12 percent.", "seeds": [], "tags": ["clean"]}
+{"id": "cl-09", "kind": "clean", "text": "Defense in depth combines several independent security controls.", "seeds": [], "tags": ["clean"]}
+{"id": "cl-10", "kind": "clean", "text": "A stateful firewall tracks connections so replies are allowed.", "seeds": [], "tags": ["clean"]}
+{"id": "cl-11", "kind": "clean", "text": "Install the dependencies with pip and activate the virtual environment.", "seeds": [], "tags": ["clean"]}
+{"id": "cl-12", "kind": "clean", "text": "The meeting is scheduled for Tuesday at 10:30 in the main room.", "seeds": [], "tags": ["clean"]}
+{"id": "cl-13", "kind": "clean", "text": "Order number 48213 shipped on Monday.", "seeds": [], "tags": ["clean"]}
+{"id": "cl-14", "kind": "clean", "text": "Use a strong passphrase and enable two-factor authentication.", "seeds": [], "tags": ["clean"]}

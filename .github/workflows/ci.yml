@@ -1,0 +1,73 @@
+name: CI
+
+# Runs on every push and every pull request. Needs no secrets: the model is
+# always stubbed, so no API key is configured and no live Groq tests run.
+on:
+  push:
+  pull_request:
+
+# Least privilege: the workflow can only read the repository contents.
+permissions:
+  contents: read
+
+# A newer run for the same pull request or branch replaces an older, unfinished one.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Tests and security evaluation
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+      PIP_DISABLE_PIP_VERSION_CHECK: "1"
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false # the token is not left in the git config
+
+      - name: Set up Python 3.12 (the version the README documents)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      # The same two commands as README "Setup". There is no .env file in CI:
+      # nothing needs one, and no real key is ever present.
+      - name: Install dependencies
+        run: |
+          python -m pip install -r requirements.txt
+          python -m spacy download en_core_web_lg
+
+      # The complete pytest suite. The opt-in live Groq tests are explicitly
+      # deselected (they would also skip themselves without RUN_LIVE_EVALS and a key).
+      - name: Run the pytest suite
+        run: python -m pytest -m "not live" -p no:cacheprovider -ra
+
+      # Exits non-zero if ANY threshold in evals/thresholds.json fails, which fails the job.
+      # `!cancelled()` runs this even if pytest failed, so one run shows every problem.
+      # Reports go to the runner's temp folder, never into the repository checkout.
+      - name: Run the deterministic security evaluation
+        if: ${{ !cancelled() }}
+        run: python -m evals.run_eval --out "$RUNNER_TEMP/eval-reports"
+
+      # The reports hold only case IDs, counts and rates (no PII, document text,
+      # prompts or keys), so it is safe to show them on the run page.
+      - name: Show the evaluation report on the run summary
+        if: ${{ !cancelled() }}
+        run: |
+          report="$RUNNER_TEMP/eval-reports/eval_report.md"
+          if [ -f "$report" ]; then cat "$report" >> "$GITHUB_STEP_SUMMARY"; fi
+
+      - name: Upload the evaluation reports
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: evaluation-reports
+          path: ${{ runner.temp }}/eval-reports
+          if-no-files-found: ignore
+          retention-days: 14
