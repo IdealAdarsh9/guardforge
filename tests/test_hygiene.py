@@ -57,7 +57,7 @@ def test_missing_groq_key_is_a_safe_502_that_names_no_setting(client, monkeypatc
 
 def _variables_read_by_config() -> set[str]:
     source = (ROOT / "app" / "config.py").read_text(encoding="utf-8")
-    return set(re.findall(r'(?:os\.getenv|_env_bool)\(\s*"([A-Z][A-Z0-9_]+)"', source))
+    return set(re.findall(r'(?:os\.getenv|_env_bool|_env_int|_env_float)\(\s*"([A-Z][A-Z0-9_]+)"', source))
 
 
 def test_every_setting_is_documented_in_env_example_and_nothing_stale_is():

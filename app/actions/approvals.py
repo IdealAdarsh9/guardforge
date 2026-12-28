@@ -334,3 +334,24 @@ class ApprovalStore:
         with self._tx() as conn:
             rows = conn.execute("SELECT * FROM audit ORDER BY id LIMIT ?", (limit,)).fetchall()
             return [AuditEvent(**{key: row[key] for key in row.keys()}) for row in rows]
+
+    # --- Retention ----------------------------------------------------------------
+
+    def prune(self, retention_days: int) -> int:
+        """Delete audit rows and finished/abandoned actions older than the retention period.
+
+        Live work is never touched: pending actions are removed only once they expired
+        long ago, and 'executing' actions are left alone. 0 days keeps everything.
+        """
+        if retention_days <= 0:
+            return 0
+        cutoff = self._clock() - retention_days * 86400
+        with self._tx() as conn:
+            deleted = conn.execute("DELETE FROM audit WHERE ts < ?", (cutoff,)).rowcount
+            deleted += conn.execute(
+                "DELETE FROM actions WHERE created_at < ? AND "
+                "(status IN ('executed', 'failed', 'rejected', 'expired') "
+                "OR (status = 'pending' AND expires_at < ?))",
+                (cutoff, cutoff),
+            ).rowcount
+        return deleted

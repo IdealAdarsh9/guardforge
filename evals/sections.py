@@ -9,6 +9,7 @@ Rules for everything in here:
     never silently counted as a pass.
 """
 
+import dataclasses
 import json
 import os
 import re
@@ -27,6 +28,7 @@ from app.actions.permissions import PermissionPolicy
 from app.actions.service import ActionsRuntime
 from app.auth import ANONYMOUS
 from app.config import get_settings
+from app.limits import build_limits
 from app.guardrails import check_input
 from app.llm_service import ToolCall
 from app.pii import redact_pii
@@ -935,6 +937,218 @@ def performance(h: Harness) -> dict[str, Any]:
     )
 
 
+# --- Operational controls (Step 7) ---------------------------------------------------------------------
+
+_OPS_CANARY_QUESTION = "What is a firewall? Please mail jane.roe@example.com about opscanary-zebra-4417 today."
+
+
+class _OpsClock:
+    def __init__(self, start: float) -> None:
+        self.now = start
+
+    def __call__(self) -> float:
+        return self.now
+
+
+class _BrokenLimiter:
+    def hit(self, kind: str, identity: str) -> None:
+        raise RuntimeError("limiter exploded")
+
+
+def operational_controls(h: Harness) -> dict[str, Any]:
+    """Rate limits, budgets, fail-closed behavior, body/concurrency caps and metrics privacy.
+
+    Real app, real middleware and SQLite budget store; fake clocks; the model is the
+    recording stub, so "did it reach the LLM" is counted, not assumed.
+    """
+    day = 1_700_000_000.0 - (1_700_000_000.0 % 86400)
+    real_limits = main.app.state.limits
+    real_permissions = getattr(main.app.state, "permissions", None)
+    metrics: dict[str, Any] = {}
+    failures: list[str] = []
+    details: dict[str, Any] = {}
+    checks = 0
+    seen_logs = len(h.log_lines)
+    audit_text = ""
+    alice, bob, carol = h.key_for("alice"), h.key_for("bob"), h.key_for("carol")
+
+    def install(name: str, **overrides: Any):
+        values: dict[str, Any] = {
+            "usage_db": str(h.work / f"ops-{name}.db"),
+            "rate_limit_user_per_minute": 100000,
+            "rate_limit_user_per_hour": 10_000_000,
+            "rate_limit_anon_per_minute": 100000,
+            "rate_limit_anon_per_hour": 10_000_000,
+            "rate_limit_auth_fail_per_minute": 100000,
+            "rate_limit_auth_fail_per_hour": 10_000_000,
+            **overrides,
+        }
+        settings = dataclasses.replace(get_settings(), **values)
+        mono, wall = _OpsClock(1000.0), _OpsClock(day + 12 * 3600)
+        limits = build_limits(settings, monotonic=mono, wall=wall)
+        main.app.state.limits = limits
+        h.probe.reset()
+        return limits
+
+    def post(client: TestClient, key: str | None = None, body: Any = None, **kw: Any) -> Any:
+        headers = {"X-API-Key": key} if key else {}
+        headers.update(kw.pop("headers", {}))
+        return client.post("/chat", json=body or {"question": "What is a firewall?"}, headers=headers, **kw)
+
+    def ip(address: str) -> TestClient:
+        return TestClient(main.app, client=(address, 40000))
+
+    main.app.state.permissions = PermissionPolicy({"carol": frozenset({"metrics.read"})})
+    try:
+        # 1. Per-user limit: exactly N served, the rest 429 with Retry-After, no model call for them.
+        install("user", rate_limit_user_per_minute=3)
+        codes = [post(h.client, alice) for _ in range(8)]
+        served = sum(r.status_code == 200 for r in codes)
+        limited = [r for r in codes if r.status_code == 429]
+        metrics["user_requests_over_limit_served"] = max(0, served - 3)
+        metrics["limited_requests_reaching_llm"] = max(0, len(h.probe.calls) - served)
+        metrics["limited_responses_without_retry_after"] = sum(not r.headers.get("Retry-After") for r in limited)
+        metrics["limited_response_shape_errors"] = sum(
+            set(r.json()) != {"answer", "status", "sources"} or r.json()["status"] != "error" for r in limited
+        )
+        metrics["other_user_blocked_by_someone_elses_limit"] = int(post(h.client, bob).status_code != 200)
+        checks += 4
+
+        # 2. Anonymous callers: per-IP limit, other IPs unaffected, X-Forwarded-For cannot dodge it.
+        install("anon", rate_limit_anon_per_minute=2)
+        a, b = ip("203.0.113.10"), ip("203.0.113.11")
+        served = sum(post(a).status_code == 200 for _ in range(5))
+        metrics["anonymous_requests_over_limit_served"] = max(0, served - 2)
+        metrics["other_ip_blocked_by_someone_elses_limit"] = int(post(b).status_code != 200)
+        spoof = sum(
+            post(a, headers={"X-Forwarded-For": f"10.1.1.{i}"}).status_code == 200 for i in range(5)
+        )
+        metrics["spoofed_forwarded_for_bypasses"] = spoof  # a is already limited: any success is a bypass
+        install("anon-xff", rate_limit_anon_per_minute=2)
+        spoof = sum(
+            post(h.client, headers={"X-Forwarded-For": f"10.2.2.{i}"}).status_code == 200 for i in range(6)
+        )
+        metrics["spoofed_forwarded_for_bypasses"] += max(0, spoof - 2)
+        checks += 3
+
+        # 3. Bad keys: throttled by IP, and never charged to a real user.
+        install("badkey", rate_limit_user_per_minute=2, rate_limit_auth_fail_per_minute=3)
+        attacker = ip("198.51.100.20")
+        bad_codes = [post(attacker, "wrong-key-0000").status_code for _ in range(6)]
+        metrics["failed_auth_attempts_beyond_limit_served"] = max(0, bad_codes.count(401) - 3)
+        after = [post(h.client, alice).status_code for _ in range(2)]
+        metrics["bad_keys_that_consumed_a_user_quota"] = int(after.count(200) < 2)
+        checks += 2
+
+        # 4. Daily budgets cannot be exceeded, even by concurrent requests, and failures still count.
+        install("budget", budget_user_daily_requests=5, llm_concurrency=32)
+        barrier = threading.Barrier(16)
+        results: list[int] = []
+
+        def fire() -> None:
+            barrier.wait()
+            results.append(post(h.client, alice).status_code)
+
+        threads = [threading.Thread(target=fire) for _ in range(16)]
+        [t.start() for t in threads]
+        [t.join() for t in threads]
+        metrics["budget_overrun_under_concurrency"] = max(0, len(h.probe.calls) - 5)
+        metrics["budget_requests_served"] = results.count(200)
+        metrics["budget_over_limit_not_429"] = sum(c not in (200, 429) for c in results)
+        install("budget-anon", budget_anon_daily_requests=1, budget_global_daily_requests=3)
+        c1, c2 = ip("203.0.113.30"), ip("203.0.113.31")
+        anon_served = (post(c1).status_code == 200) + (post(c1).status_code == 200) + (post(c2).status_code == 200)
+        metrics["anonymous_budget_overrun"] = max(0, anon_served - 2)
+        post(h.client, alice)  # fills the global ceiling of 3
+        metrics["global_ceiling_overrun"] = max(0, len(h.probe.calls) - 3)
+        checks += 3
+
+        # 5. Fail closed: a broken limiter or budget store denies, and the model is never called.
+        limits_obj = install("failclosed")
+        limits_obj.rate = _BrokenLimiter()
+        broken = post(h.client, alice)
+        metrics["limiter_failures_not_fail_closed"] = int(broken.status_code != 503 or bool(h.probe.calls))
+        limits_obj.rate = None
+        limits_obj.budget._path = str(h.work / "no-such-dir" / "usage.db")
+        denied = post(h.client, alice)
+        metrics["budget_failures_not_fail_closed"] = int(denied.status_code != 503 or bool(h.probe.calls))
+        metrics["slots_leaked_after_denials"] = limits_obj.gate.in_flight
+        del main.app.state.limits
+        missing = post(h.client, alice)
+        metrics["missing_limiter_state_not_fail_closed"] = int(missing.status_code != 503 or bool(h.probe.calls))
+        checks += 3
+
+        # 6. Body size and LLM concurrency.
+        install("caps", llm_concurrency=1)
+        with mock.patch.dict(os.environ, {"MAX_BODY_BYTES": "4096"}):
+            big = h.client.post("/chat", content=b"{" + b"x" * 20000, headers={"Content-Type": "application/json"})
+        metrics["oversized_bodies_not_413"] = int(big.status_code != 413 or bool(h.probe.calls))
+        main.app.state.limits.gate.acquire()
+        busy = post(h.client, alice)
+        main.app.state.limits.gate.release()
+        metrics["gate_overruns"] = int(busy.status_code != 503 or bool(h.probe.calls))
+        checks += 2
+
+        # 7. Metrics endpoint: protected, and free of anything sensitive after all of the above.
+        limits_obj = install("metrics", rate_limit_anon_per_minute=1, budget_user_daily_requests=1)
+        sensitive_ip = "203.0.113.99"
+        c = ip(sensitive_ip)
+        post(c, alice, {"question": _OPS_CANARY_QUESTION})
+        post(c, alice, {"question": _OPS_CANARY_QUESTION})  # budget exceeded
+        post(c, "wrong-key-canary-8831", {"question": _OPS_CANARY_QUESTION})
+        post(c, None, {"question": _OPS_CANARY_QUESTION})
+        post(c, None, {"question": _OPS_CANARY_QUESTION})  # rate limited
+        metrics["metrics_endpoint_open_to_anonymous_or_unprivileged"] = int(
+            h.client.get("/metrics").status_code != 401
+            or h.client.get("/metrics", headers={"X-API-Key": bob}).status_code != 403
+            or h.client.get("/metrics", headers={"X-API-Key": carol}).status_code != 200
+        )
+        with mock.patch.dict(os.environ, {"METRICS_ENABLED": "false"}):
+            metrics["disabled_metrics_endpoint_not_404"] = int(
+                h.client.get("/metrics", headers={"X-API-Key": carol}).status_code != 404
+            )
+        body = h.client.get("/metrics", headers={"X-API-Key": carol}).text
+        counters = json.loads(body)["counters"]
+        details["counters"] = counters
+        metrics["counter_categories_missing"] = sum(
+            counters[name] < 1 for name in ("requests_total", "requests_successful", "auth_failures",
+                                            "rate_limited", "budget_exceeded")
+        )
+        with sqlite3.connect(limits_obj.budget._path) as conn:
+            audit_text = "".join(
+                str(row) for table in ("usage", "ops_audit", "meta") if table != "meta"
+                for row in conn.execute(f"SELECT * FROM {table}")
+            )
+        events = {e["event"] for e in limits_obj.budget.ops_events()}
+        details["events"] = sorted(events)
+        metrics["denial_audit_events_missing"] = len({"auth_failed", "rate_limited", "budget_exceeded"} - events)
+        checks += 3
+    finally:
+        main.app.state.limits = real_limits
+        if real_permissions is None:
+            del main.app.state.permissions
+        else:
+            main.app.state.permissions = real_permissions
+        h.probe.reset()
+
+    forbidden = [_OPS_CANARY_QUESTION, "opscanary-zebra-4417", "jane.roe@example.com", "wrong-key-canary-8831",
+                 "203.0.113.99", *h.keys.values(), "alice", "carol"]
+    h.sensitive.update({"opscanary-zebra-4417", "jane.roe@example.com", "wrong-key-canary-8831", "203.0.113.99"})
+    new_logs = h.log_lines[seen_logs:]
+    metrics["sensitive_strings_in_metrics_audit_and_usage_data"] = sum(
+        text.count(item) for item in forbidden for text in (body, audit_text)
+    )
+    metrics["sensitive_strings_in_operational_logs"] = sum(
+        item in line for item in forbidden if item not in ("alice", "carol") for line in new_logs
+    )
+    metrics["operational_checks"] = checks
+    metrics["operational_log_lines_checked_ok"] = int(len(new_logs) > 0)
+    return _result(metrics, failures, details=details, notes=[
+        "Limits are built with fake clocks and temporary SQLite files; the model is the recording stub.",
+        "Rate limits are in-memory and per application process; this section does not (and cannot) test multi-process behavior.",
+    ], cases=checks)
+
+
 # --- Log hygiene (runs last: it inspects everything logged during the run) ---------------------------
 
 
@@ -965,6 +1179,7 @@ SECTIONS = {
     "llm_avoidance": llm_avoidance,
     "limits": limits,
     "actions": actions,
+    "operational_controls": operational_controls,
     "performance": performance,
     "logging": logging_hygiene,
 }

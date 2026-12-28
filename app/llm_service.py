@@ -15,7 +15,9 @@ from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any
 
-from openai import OpenAI, OpenAIError
+import time
+
+from openai import APIConnectionError, APITimeoutError, InternalServerError, OpenAI, OpenAIError, Timeout
 
 from app.config import get_settings
 from app.rag.ingestion import Chunk
@@ -43,12 +45,24 @@ def _get_client() -> OpenAI:
     settings = get_settings()
     if not settings.groq_api_key:
         raise LLMError("GROQ_API_KEY is not configured")
+    # Explicit per-phase HTTP timeouts. These bound each phase of ONE attempt; they
+    # are not a total deadline (a slow server that keeps sending data can exceed
+    # the read timeout in sum). The SDK's own retries are off: we retry below, only
+    # for quick failures, so retries cannot multiply the waiting time.
     return OpenAI(
         api_key=settings.groq_api_key,
         base_url=settings.groq_base_url,
-        timeout=settings.llm_timeout_seconds,
-        max_retries=1,
+        timeout=Timeout(
+            connect=settings.llm_connect_timeout_seconds,
+            read=settings.llm_timeout_seconds,
+            write=settings.llm_write_timeout_seconds,
+            pool=settings.llm_pool_timeout_seconds,
+        ),
+        max_retries=0,
     )
+
+
+_RETRY_BACKOFF_SECONDS = 0.5  # patched to 0 in tests
 
 
 def _complete(messages: list[dict[str, str]], tools: Sequence[dict[str, Any]] | None = None) -> Any:
@@ -57,16 +71,29 @@ def _complete(messages: list[dict[str, str]], tools: Sequence[dict[str, Any]] | 
     request: dict[str, Any] = {
         "model": settings.openai_model,
         "messages": messages,
-        "max_tokens": 500,
+        "max_tokens": settings.llm_max_output_tokens,
     }
     if tools:
         request["tools"] = list(tools)
         request["tool_choice"] = "auto"
-    try:
-        response = _get_client().chat.completions.create(**request)
-    except OpenAIError as exc:
-        # Only the exception class name is kept (e.g. "APITimeoutError").
-        raise LLMError(type(exc).__name__) from None
+    client = _get_client()
+    attempt = 0
+    while True:
+        try:
+            response = client.chat.completions.create(**request)
+            break
+        except OpenAIError as exc:
+            # Retry only quick, transient failures. Never a timeout (it already waited
+            # the full time) and never a 429 (retrying would amplify throttling).
+            retryable = isinstance(exc, (APIConnectionError, InternalServerError)) and not isinstance(
+                exc, APITimeoutError
+            )
+            if retryable and attempt < settings.llm_max_retries:
+                attempt += 1
+                time.sleep(_RETRY_BACKOFF_SECONDS)
+                continue
+            # Only the exception class name is kept (e.g. "APITimeoutError").
+            raise LLMError(type(exc).__name__) from None
 
     if not response.choices:
         raise LLMError("LLM returned no choices")

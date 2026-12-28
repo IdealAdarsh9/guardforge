@@ -15,7 +15,7 @@ import logging
 import re
 from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, Depends, Header
+from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
@@ -23,8 +23,10 @@ from app.actions.approvals import ActionNotFound, ActionNotPending, ActionRecord
 from app.actions.permissions import DECIDE_APPROVALS
 from app.actions.registry import TOOLS
 from app.actions.service import ActionExecutionError, ActionsRuntime, get_actions, iso, run_approved
-from app.auth import AuthError, Principal, authenticate
+from app.auth import Principal
 from app.config import get_settings
+from app.limits import Caller
+from app.middleware import caller_of
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -59,14 +61,13 @@ def _error(code: int, message: str) -> JSONResponse:
     return JSONResponse(status_code=code, content=body.model_dump(exclude_none=True))
 
 
-def _identify(api_key: str | None) -> Principal | JSONResponse:
-    try:
-        principal = authenticate(api_key)
-    except AuthError:
+def _identify(caller: Caller) -> Principal | JSONResponse:
+    # The caller was verified (and rate-limited) once, by the middleware.
+    if caller.auth_failed:
         return _error(401, "Invalid or unrecognized API key.")
-    if principal.is_anonymous:
+    if caller.principal.is_anonymous:
         return _error(401, "Authentication required.")
-    return principal
+    return caller.principal
 
 
 def _view(record: ActionRecord) -> ActionView:
@@ -95,14 +96,13 @@ def _not_pending(exc: ActionNotPending) -> JSONResponse:
 
 
 Runtime = Annotated[ActionsRuntime | None, Depends(get_actions)]
-ApiKey = Annotated[str | None, Header()]
 
 
 @router.get("/approvals")
-def list_approvals(runtime: Runtime, x_api_key: ApiKey = None):
+def list_approvals(request: Request, runtime: Runtime):
     if runtime is None:
         return _error(404, "Not found.")
-    who = _identify(x_api_key)
+    who = _identify(caller_of(request))
     if isinstance(who, JSONResponse):
         return who
     # Approvers see every pending action; everyone else only their own.
@@ -112,10 +112,10 @@ def list_approvals(runtime: Runtime, x_api_key: ApiKey = None):
 
 
 @router.post("/approvals/{action_id}/approve")
-def approve(action_id: str, runtime: Runtime, x_api_key: ApiKey = None):
+def approve(action_id: str, request: Request, runtime: Runtime):
     if runtime is None:
         return _error(404, "Not found.")
-    who = _identify(x_api_key)
+    who = _identify(caller_of(request))
     if isinstance(who, JSONResponse):
         return who
     if not runtime.policy.has(who, DECIDE_APPROVALS):
@@ -160,10 +160,10 @@ def approve(action_id: str, runtime: Runtime, x_api_key: ApiKey = None):
 
 
 @router.post("/approvals/{action_id}/reject")
-def reject(action_id: str, runtime: Runtime, x_api_key: ApiKey = None):
+def reject(action_id: str, request: Request, runtime: Runtime):
     if runtime is None:
         return _error(404, "Not found.")
-    who = _identify(x_api_key)
+    who = _identify(caller_of(request))
     if isinstance(who, JSONResponse):
         return who
     if not _ACTION_ID.fullmatch(action_id):

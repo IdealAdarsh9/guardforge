@@ -2,6 +2,6 @@
   "users": {
     "alice": ["notes.create"],
     "bob": [],
-    "carol": ["approvals.decide"]
+    "carol": ["approvals.decide", "metrics.read"]
   }
 }

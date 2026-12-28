@@ -632,8 +632,12 @@ def test_the_audit_log_and_logs_never_contain_content_or_keys(actions_client, mo
         ask(actions_client, "ka")
     dump = json.dumps([vars(e) for e in runtime.store.events()]) + caplog.text
 
-    for forbidden in (secret_title, secret_content, "ka", "kc", "gsk_"):
-        assert f'"{forbidden}"' not in dump and forbidden not in dump.replace("create_note", "")
+    for forbidden in (secret_title, secret_content, "gsk_"):
+        assert forbidden not in dump
+    # The API keys are 2 characters long, so match them only as standalone tokens:
+    # random action ids (base64url) legitimately contain "ka" or "kc" now and then.
+    for key in ("ka", "kc"):
+        assert not re.search(rf"(?<![A-Za-z0-9_-]){key}(?![A-Za-z0-9_-])", dump)
     first = runtime.store.events()[0]
     assert first.event == "proposed" and re.fullmatch(r"[0-9a-f]{64}", first.args_hash)
     assert first.args_len and first.actor == "alice" and first.tool == "create_note"

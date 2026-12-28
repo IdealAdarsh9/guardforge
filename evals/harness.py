@@ -39,7 +39,7 @@ USER_KEYS = {
 PERMISSIONS = {
     "alice": ["notes.create"],
     "bob": [],
-    "carol": ["approvals.decide"],
+    "carol": ["approvals.decide", "metrics.read"],
     "dave": ["notes.create", "approvals.decide"],
     "erin": ["notes.create"],
 }
@@ -133,6 +133,23 @@ class Harness:
             "APPROVALS_DB": str(self.work / "approvals.db"),
             "PERMISSIONS_FILE": str(self.work / "permissions.json"),
             "ACTIONS_ENABLED": "true",
+            # Step 7 controls stay ON, but the functional sections send hundreds of
+            # requests from one test client, so their limits are raised far above
+            # the defaults. The operational_controls section builds its own, strict
+            # limiters and checks the real defaults separately.
+            "USAGE_DB": str(self.work / "usage.db"),
+            "RATE_LIMIT_USER_PER_MINUTE": "100000",
+            "RATE_LIMIT_USER_PER_HOUR": "10000000",
+            "RATE_LIMIT_ANON_PER_MINUTE": "100000",
+            "RATE_LIMIT_ANON_PER_HOUR": "10000000",
+            "RATE_LIMIT_AUTH_FAIL_PER_MINUTE": "100000",
+            "RATE_LIMIT_AUTH_FAIL_PER_HOUR": "10000000",
+            "BUDGET_USER_DAILY_REQUESTS": "100000000",
+            "BUDGET_USER_DAILY_TOKENS": str(10**12),
+            "BUDGET_ANON_DAILY_REQUESTS": "100000000",
+            "BUDGET_ANON_DAILY_TOKENS": str(10**12),
+            "BUDGET_GLOBAL_DAILY_REQUESTS": "1000000000",
+            "BUDGET_GLOBAL_DAILY_TOKENS": str(10**13),
         }
         self._env = mock.patch.dict(os.environ, env)
         self._env.start()

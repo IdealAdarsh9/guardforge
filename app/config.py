@@ -39,6 +39,41 @@ class Settings:
     # Maps client API key -> user id. Never log or return this.
     api_keys: dict[str, str] = field(default_factory=dict, repr=False)
 
+    # --- Operational controls (Step 7). Everything here is on by default. ---
+    # In-memory rate limits: valid for ONE application process only.
+    rate_limit_enabled: bool = True
+    rate_limit_user_per_minute: int = 60
+    rate_limit_user_per_hour: int = 600
+    rate_limit_anon_per_minute: int = 20
+    rate_limit_anon_per_hour: int = 200
+    rate_limit_auth_fail_per_minute: int = 10
+    rate_limit_auth_fail_per_hour: int = 50
+    rate_limit_max_tracked: int = 10000
+    # Durable (SQLite) daily budgets, counted per UTC calendar day.
+    budgets_enabled: bool = True
+    usage_db: str = "data/usage.db"
+    budget_user_daily_requests: int = 500
+    budget_user_daily_tokens: int = 500000
+    budget_anon_daily_requests: int = 50
+    budget_anon_daily_tokens: int = 50000
+    budget_global_daily_requests: int = 5000
+    budget_global_daily_tokens: int = 5000000
+    # LLM call limits.
+    llm_max_output_tokens: int = 500
+    llm_concurrency: int = 8
+    llm_connect_timeout_seconds: float = 5.0
+    llm_write_timeout_seconds: float = 10.0
+    llm_pool_timeout_seconds: float = 5.0
+    llm_max_retries: int = 1
+    max_body_bytes: int = 65536
+    # Metrics and audit.
+    metrics_enabled: bool = True
+    metrics_permission: str = "metrics.read"
+    audit_retention_days: int = 90
+    # Optional secret salt for identity hashes in logs/metrics/audit (else a random
+    # per-database salt is generated and stored).
+    log_hash_salt: str | None = field(default=None, repr=False)
+
 
 def _parse_api_keys(raw: str) -> dict[str, str]:
     """Parse AUTH_API_KEYS="alice:key1,bob:key2" into {"key1": "alice", "key2": "bob"}."""
@@ -55,6 +90,33 @@ def _env_bool(name: str, default: bool = False) -> bool:
     if value is None:
         return default
     return value.strip().lower() in {"1", "true", "yes", "on"}
+
+
+class ConfigError(ValueError):
+    """A setting has an invalid value. The message names the variable, never a secret."""
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return int(raw.strip())
+    except ValueError:
+        raise ConfigError(f"{name} must be an integer") from None
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = float(raw.strip())
+    except ValueError:
+        raise ConfigError(f"{name} must be a number") from None
+    if value != value or value in (float("inf"), float("-inf")):
+        raise ConfigError(f"{name} must be a finite number")
+    return value
 
 
 def get_settings() -> Settings:
@@ -79,4 +141,77 @@ def get_settings() -> Settings:
         approval_ttl_seconds=int(os.getenv("APPROVAL_TTL_SECONDS", "900")),
         max_pending_per_user=int(os.getenv("MAX_PENDING_PER_USER", "5")),
         allow_self_approval=_env_bool("ALLOW_SELF_APPROVAL", False),
+        rate_limit_enabled=_env_bool("RATE_LIMIT_ENABLED", True),
+        rate_limit_user_per_minute=_env_int("RATE_LIMIT_USER_PER_MINUTE", 60),
+        rate_limit_user_per_hour=_env_int("RATE_LIMIT_USER_PER_HOUR", 600),
+        rate_limit_anon_per_minute=_env_int("RATE_LIMIT_ANON_PER_MINUTE", 20),
+        rate_limit_anon_per_hour=_env_int("RATE_LIMIT_ANON_PER_HOUR", 200),
+        rate_limit_auth_fail_per_minute=_env_int("RATE_LIMIT_AUTH_FAIL_PER_MINUTE", 10),
+        rate_limit_auth_fail_per_hour=_env_int("RATE_LIMIT_AUTH_FAIL_PER_HOUR", 50),
+        rate_limit_max_tracked=_env_int("RATE_LIMIT_MAX_TRACKED", 10000),
+        budgets_enabled=_env_bool("BUDGETS_ENABLED", True),
+        usage_db=os.getenv("USAGE_DB", "data/usage.db"),
+        budget_user_daily_requests=_env_int("BUDGET_USER_DAILY_REQUESTS", 500),
+        budget_user_daily_tokens=_env_int("BUDGET_USER_DAILY_TOKENS", 500000),
+        budget_anon_daily_requests=_env_int("BUDGET_ANON_DAILY_REQUESTS", 50),
+        budget_anon_daily_tokens=_env_int("BUDGET_ANON_DAILY_TOKENS", 50000),
+        budget_global_daily_requests=_env_int("BUDGET_GLOBAL_DAILY_REQUESTS", 5000),
+        budget_global_daily_tokens=_env_int("BUDGET_GLOBAL_DAILY_TOKENS", 5000000),
+        llm_max_output_tokens=_env_int("LLM_MAX_OUTPUT_TOKENS", 500),
+        llm_concurrency=_env_int("LLM_CONCURRENCY", 8),
+        llm_connect_timeout_seconds=_env_float("LLM_CONNECT_TIMEOUT_SECONDS", 5.0),
+        llm_write_timeout_seconds=_env_float("LLM_WRITE_TIMEOUT_SECONDS", 10.0),
+        llm_pool_timeout_seconds=_env_float("LLM_POOL_TIMEOUT_SECONDS", 5.0),
+        llm_max_retries=_env_int("LLM_MAX_RETRIES", 1),
+        max_body_bytes=_env_int("MAX_BODY_BYTES", 65536),
+        metrics_enabled=_env_bool("METRICS_ENABLED", True),
+        metrics_permission=os.getenv("METRICS_PERMISSION", "metrics.read").strip(),
+        audit_retention_days=_env_int("AUDIT_RETENTION_DAYS", 90),
+        log_hash_salt=os.getenv("LOG_HASH_SALT") or None,
     )
+
+
+# (field, minimum, maximum) for numeric operational settings. Checked at startup so a
+# typo cannot silently turn a control off (for example a limit of 0 or -1).
+_RANGES: tuple[tuple[str, float, float], ...] = (
+    ("rate_limit_user_per_minute", 1, 100000),
+    ("rate_limit_user_per_hour", 1, 10000000),
+    ("rate_limit_anon_per_minute", 1, 100000),
+    ("rate_limit_anon_per_hour", 1, 10000000),
+    ("rate_limit_auth_fail_per_minute", 1, 100000),
+    ("rate_limit_auth_fail_per_hour", 1, 10000000),
+    ("rate_limit_max_tracked", 100, 1000000),
+    ("budget_user_daily_requests", 1, 100000000),
+    ("budget_user_daily_tokens", 1, 10**12),
+    ("budget_anon_daily_requests", 1, 100000000),
+    ("budget_anon_daily_tokens", 1, 10**12),
+    ("budget_global_daily_requests", 1, 1000000000),
+    ("budget_global_daily_tokens", 1, 10**13),
+    ("llm_max_output_tokens", 1, 32768),
+    ("llm_concurrency", 1, 32),
+    ("llm_connect_timeout_seconds", 0.1, 120),
+    ("llm_write_timeout_seconds", 0.1, 120),
+    ("llm_pool_timeout_seconds", 0.1, 120),
+    ("llm_timeout_seconds", 0.1, 300),
+    ("llm_max_retries", 0, 3),
+    ("max_body_bytes", 1024, 10485760),
+    ("audit_retention_days", 0, 36500),
+)
+
+
+def validate_settings(settings: Settings | None = None) -> Settings:
+    """Raise ConfigError for any out-of-range operational setting; called at startup."""
+    settings = settings or get_settings()
+    for name, low, high in _RANGES:
+        value = getattr(settings, name)
+        if not (low <= value <= high):
+            raise ConfigError(f"{name.upper()} must be between {low} and {high}")
+    # A per-minute limit above the per-hour limit could never be reached.
+    for kind in ("user", "anon", "auth_fail"):
+        if getattr(settings, f"rate_limit_{kind}_per_minute") > getattr(settings, f"rate_limit_{kind}_per_hour"):
+            raise ConfigError(f"RATE_LIMIT_{kind.upper()}_PER_MINUTE must not exceed the per-hour limit")
+    if settings.max_body_bytes < settings.max_question_chars:
+        raise ConfigError("MAX_BODY_BYTES must be at least MAX_QUESTION_CHARS")
+    if not settings.metrics_permission:
+        raise ConfigError("METRICS_PERMISSION must not be empty")
+    return settings

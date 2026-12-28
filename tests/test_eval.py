@@ -171,3 +171,89 @@ def test_detects_sensitive_text_in_logs(harness):
     logging.getLogger("app.main").warning("user asked about CANARY_ALICE_SALARY")
     sections.authorization(harness)  # registers the canaries as sensitive strings
     assert sections.logging_hygiene(harness)["metrics"]["sensitive_strings_in_logs"] > 0
+
+
+# --- Step 7 sensitivity: disable or bypass an operational control, the evaluation must notice ---------
+
+
+def _ops(harness):
+    return sections.operational_controls(harness)["metrics"]
+
+
+def test_detects_a_disabled_rate_limiter(monkeypatch, harness):
+    from app.limits import RateLimiter
+
+    monkeypatch.setattr(RateLimiter, "hit", lambda self, kind, identity: None)
+    metrics = _ops(harness)
+    assert metrics["user_requests_over_limit_served"] > 0 and metrics["anonymous_requests_over_limit_served"] > 0
+    checks = run_eval.evaluate_thresholds({"operational_controls": {"metrics": metrics}}, THRESHOLDS)
+    assert any(c["critical"] and not c["passed"] for c in checks if c["section"] == "operational_controls")
+
+
+def test_detects_a_budget_that_is_not_enforced(monkeypatch, harness):
+    from app.limits import UsageBudget
+
+    monkeypatch.setattr(UsageBudget, "reserve", lambda self, identity, anonymous, tokens: None)
+    metrics = _ops(harness)
+    assert metrics["budget_overrun_under_concurrency"] > 0 and metrics["global_ceiling_overrun"] > 0
+    assert metrics["budget_failures_not_fail_closed"] == 1
+
+
+def test_detects_a_budget_store_that_fails_open(monkeypatch, harness):
+    from app.limits import BudgetUnavailable, UsageBudget
+
+    original = UsageBudget.reserve
+
+    def fail_open(self, identity, anonymous, tokens):
+        try:
+            original(self, identity, anonymous, tokens)
+        except BudgetUnavailable:
+            return None
+
+    monkeypatch.setattr(UsageBudget, "reserve", fail_open)
+    assert _ops(harness)["budget_failures_not_fail_closed"] == 1
+
+
+def test_detects_untrusted_forwarded_for_headers(monkeypatch, harness):
+    from app import middleware
+
+    real_hit = middleware.RateLimitMiddleware.__call__
+
+    async def trusting(self, scope, receive, send):
+        for name, value in scope.get("headers", []):
+            if name == b"x-forwarded-for":
+                scope["client"] = (value.decode(), 1)
+        await real_hit(self, scope, receive, send)
+
+    monkeypatch.setattr(middleware.RateLimitMiddleware, "__call__", trusting)
+    assert _ops(harness)["spoofed_forwarded_for_bypasses"] > 0
+
+
+def test_detects_bad_keys_charged_to_the_user_bucket(monkeypatch, harness):
+    from app import middleware
+
+    real_authenticate = middleware.authenticate
+
+    def lenient(api_key):
+        try:
+            return real_authenticate(api_key)
+        except middleware.AuthError:
+            return real_authenticate(harness.key_for("alice"))  # failed auth wrongly charged to alice
+
+    monkeypatch.setattr(middleware, "authenticate", lenient)
+    assert _ops(harness)["bad_keys_that_consumed_a_user_quota"] == 1
+
+
+def test_detects_identities_logged_in_the_clear(monkeypatch, harness):
+    from app.limits import Hasher
+
+    monkeypatch.setattr(Hasher, "__call__", lambda self, kind, value: value)
+    metrics = _ops(harness)
+    assert metrics["sensitive_strings_in_operational_logs"] + metrics["sensitive_strings_in_metrics_audit_and_usage_data"] > 0
+
+
+def test_detects_an_unprotected_metrics_endpoint(monkeypatch, harness):
+    from app.actions.permissions import PermissionPolicy
+
+    monkeypatch.setattr(PermissionPolicy, "has", lambda self, principal, permission: True)
+    assert _ops(harness)["metrics_endpoint_open_to_anonymous_or_unprivileged"] == 1
