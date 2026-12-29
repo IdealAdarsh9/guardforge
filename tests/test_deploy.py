@@ -324,10 +324,17 @@ def test_only_the_application_port_is_exposed():
     assert re.findall(r"^EXPOSE\s+(.+)$", dockerfile(), re.M) == ["8000"]
 
 
+
 def test_the_image_pins_the_spacy_model_and_leaves_test_tools_out():
     text = dockerfile()
-    assert re.search(r"spacy download en_core_web_lg-\d+\.\d+\.\d+", text)
+    assert re.search(
+        r"explosion/spacy-models/releases/download/"
+        r"en_core_web_lg-(\d+\.\d+\.\d+)/"
+        r"en_core_web_lg-\1-py3-none-any\.whl",
+        text,
+    )
     assert "pytest" in text and "sed '/^pytest==/d'" in text
+
 
 
 def test_the_image_does_not_ship_the_development_permissions_sample():
