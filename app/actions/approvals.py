@@ -149,6 +149,18 @@ class ApprovalStore:
         except OSError:
             pass
 
+    def check(self) -> bool:
+        """Readiness probe: can the database be opened and queried? Never raises."""
+        try:
+            conn = sqlite3.connect(self._path, timeout=2.0)
+            try:
+                conn.execute("SELECT 1 FROM actions LIMIT 1").fetchall()
+            finally:
+                conn.close()
+            return True
+        except (sqlite3.Error, OSError):
+            return False
+
     @contextmanager
     def _tx(self) -> Iterator[sqlite3.Connection]:
         """One write transaction. BEGIN IMMEDIATE makes concurrent writers take turns."""

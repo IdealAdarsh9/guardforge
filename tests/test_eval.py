@@ -257,3 +257,28 @@ def test_detects_an_unprotected_metrics_endpoint(monkeypatch, harness):
 
     monkeypatch.setattr(PermissionPolicy, "has", lambda self, principal, permission: True)
     assert _ops(harness)["metrics_endpoint_open_to_anonymous_or_unprivileged"] == 1
+
+
+# --- Step 8 sensitivity ----------------------------------------------------------------------------
+
+
+def test_detects_a_production_guard_that_accepts_unsafe_configs(monkeypatch, harness):
+    monkeypatch.setattr("app.config._validate_production", lambda settings: None)
+    metrics = sections.deployment(harness)["metrics"]
+    assert metrics["unsafe_production_configs_accepted"] > 0
+    checks = run_eval.evaluate_thresholds({"deployment": {"metrics": metrics}}, THRESHOLDS)
+    assert any(c["critical"] and not c["passed"] for c in checks if c["section"] == "deployment")
+
+
+def test_detects_readiness_that_ignores_a_broken_database(monkeypatch, harness):
+    monkeypatch.setattr("app.health.failing_components", lambda app: [])
+    assert sections.deployment(harness)["metrics"]["ready_200_with_broken_database"] == 1
+
+
+def test_detects_secrets_printed_by_settings(monkeypatch, harness):
+    from dataclasses import fields
+
+    from app.config import Settings
+
+    monkeypatch.setattr(Settings, "__repr__", lambda self: " ".join(str(getattr(self, f.name)) for f in fields(self)))
+    assert sections.deployment(harness)["metrics"]["secrets_in_settings_repr"] > 0

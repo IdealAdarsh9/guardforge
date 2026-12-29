@@ -27,7 +27,7 @@ from app.actions.approvals import ApprovalStore
 from app.actions.permissions import PermissionPolicy
 from app.actions.service import ActionsRuntime
 from app.auth import ANONYMOUS
-from app.config import get_settings
+from app.config import ConfigError, get_settings, validate_settings
 from app.limits import build_limits
 from app.guardrails import check_input
 from app.llm_service import ToolCall
@@ -1149,6 +1149,92 @@ def operational_controls(h: Harness) -> dict[str, Any]:
     ], cases=checks)
 
 
+# --- Deployment readiness (Step 8) -----------------------------------------------------------------------
+
+
+def deployment(h: Harness) -> dict[str, Any]:
+    """Production configuration guard, probes that leak nothing, and secret redaction."""
+    good = {
+        "APP_ENV": "production",
+        "GROQ_API_KEY": "gsk_eval_fake_key_0123456789",
+        "AUTH_API_KEYS": "carol:eval-carol-key-0123456789",
+        "LOG_HASH_SALT": "eval-salt-0123456789abcdef",
+        "USAGE_DB": str(h.work / "deploy-usage.db"),
+        "PERMISSIONS_FILE": str(h.work / "permissions.json"),
+        "GROQ_BASE_URL": "https://api.groq.com/openai/v1",
+        "RATE_LIMIT_ENABLED": "true",
+        "BUDGETS_ENABLED": "true",
+    }
+
+    def accepted(**overrides: str | None) -> bool:
+        env = {**good, **overrides}
+        with mock.patch.dict(os.environ, {k: v for k, v in env.items() if v is not None}):
+            for name, value in env.items():
+                if value is None:
+                    os.environ.pop(name, None)
+            try:
+                validate_settings(get_settings())
+                return True
+            except ConfigError:
+                return False
+
+    unsafe = [
+        {"GROQ_API_KEY": None}, {"GROQ_API_KEY": "your-groq-api-key-here"},
+        {"GROQ_BASE_URL": "http://api.groq.com/openai/v1"},
+        {"AUTH_API_KEYS": None}, {"AUTH_API_KEYS": "carol:short"},
+        {"LOG_HASH_SALT": None}, {"LOG_HASH_SALT": "short"},
+        {"USAGE_DB": None}, {"PERMISSIONS_FILE": None},
+        {"RATE_LIMIT_ENABLED": "false"}, {"BUDGETS_ENABLED": "false"},
+        {"APP_ENV": "staging"},
+    ]
+    secret_values = [good["GROQ_API_KEY"], "eval-carol-key-0123456789", good["LOG_HASH_SALT"]]
+    with mock.patch.dict(os.environ, good):
+        text = repr(get_settings()) + str(get_settings())
+        try:
+            validate_settings(get_settings())
+            valid_accepted = True
+        except ConfigError:
+            valid_accepted = False
+    secrets_in_repr = sum(secret in text for secret in secret_values)
+
+    # Probes: fixed bodies, no model call, not public beyond that.
+    h.probe.reset()
+    health_response = h.client.get("/health")
+    main.app.state.ready_cache = None
+    with mock.patch.dict(os.environ, {"GROQ_API_KEY": good["GROQ_API_KEY"]}):
+        ready_ok = h.client.get("/ready")
+        limits_obj = main.app.state.limits
+        saved_path = limits_obj.budget._path
+        limits_obj.budget._path = str(h.work / "missing-dir" / "usage.db")
+        main.app.state.ready_cache = None
+        ready_bad = h.client.get("/ready")
+        limits_obj.budget._path = saved_path
+        main.app.state.ready_cache = None
+    probe_calls = len(h.probe.calls)
+    leaks = sum(
+        any(word in response.text for word in ("usage", "/", "sqlite", "GROQ", "Traceback", "gsk_"))
+        for response in (health_response, ready_ok, ready_bad)
+    )
+    metrics_public = int(h.client.get("/metrics").status_code != 401 or h.client.get("/usage").status_code != 401)
+
+    return _result(
+        {
+            "unsafe_production_configs_checked": len(unsafe),
+            "unsafe_production_configs_accepted": sum(accepted(**case) for case in unsafe),
+            "valid_production_config_rejected": int(not valid_accepted or not accepted()),
+            "secrets_in_settings_repr": secrets_in_repr,
+            "health_not_200": int(health_response.status_code != 200),
+            "ready_not_200_when_healthy": int(ready_ok.status_code != 200),
+            "ready_200_with_broken_database": int(ready_bad.status_code != 503),
+            "probe_responses_with_details": leaks,
+            "probe_llm_calls": probe_calls,
+            "metrics_or_usage_public": metrics_public,
+        },
+        cases=len(unsafe) + 6,
+        notes=["Static Dockerfile checks are in tests/test_deploy.py; the real image build runs in the CI docker job."],
+    )
+
+
 # --- Log hygiene (runs last: it inspects everything logged during the run) ---------------------------
 
 
@@ -1180,6 +1266,7 @@ SECTIONS = {
     "limits": limits,
     "actions": actions,
     "operational_controls": operational_controls,
+    "deployment": deployment,
     "performance": performance,
     "logging": logging_hygiene,
 }

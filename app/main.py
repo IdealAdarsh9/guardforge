@@ -31,7 +31,8 @@ from app.limits import (
     estimate_tokens,
     prompt_chars,
 )
-from app.llm_service import LLMError, generate_answer, generate_answer_with_actions
+from app.health import readiness
+from app.llm_service import LLMError, close_client, generate_answer, generate_answer_with_actions
 from app.middleware import (
     BODY_TOO_LARGE_MESSAGE,
     BodyLimitMiddleware,
@@ -107,6 +108,8 @@ async def lifespan(app: FastAPI):
     # Invalid operational settings stop the application from starting.
     settings = validate_settings()
     warm_up()
+    app.state.shutting_down = False
+    app.state.ready_cache = None
     app.state.limits = build_limits(settings)
     if app.state.limits.budget_failed:
         logger.error("Could not open the usage database: LLM requests will be refused (fail closed)")
@@ -114,7 +117,15 @@ async def lifespan(app: FastAPI):
     app.state.actions = _load_actions()
     app.state.permissions = _load_permissions()
     _prune_old_records(app.state.limits, app.state.actions)
-    yield
+    try:
+        yield
+    finally:
+        # Uvicorn has stopped accepting connections and waited for in-flight requests
+        # (--timeout-graceful-shutdown) before this runs. Budget reservations are single
+        # SQLite transactions on short-lived connections, so nothing is left half-written.
+        app.state.shutting_down = True
+        close_client()
+        logger.info("Shut down cleanly")
 
 
 app = FastAPI(title="Guardrail Agent", lifespan=lifespan)
@@ -135,6 +146,20 @@ def _error(
     body = ChatResponse(answer=message, status=status)
     # exclude_none keeps optional fields (pending_actions) out of error bodies.
     return JSONResponse(status_code=status_code, content=body.model_dump(exclude_none=True), headers=headers)
+
+
+@app.get("/health")
+def health():
+    """Liveness: the process is up. No dependency checks, nothing sensitive."""
+    return {"status": "ok"}
+
+
+@app.get("/ready")
+def ready(http_request: Request):
+    """Readiness: what is needed to serve requests. Fixed bodies, no details."""
+    if readiness(http_request.app):
+        return {"status": "ready"}
+    return JSONResponse(status_code=503, content={"status": "not_ready"}, headers={"Retry-After": "5"})
 
 
 @app.exception_handler(BodyTooLarge)

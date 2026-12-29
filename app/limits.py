@@ -314,6 +314,18 @@ class UsageBudget:
             "resets_in_seconds": seconds_left,
         }
 
+    def check(self) -> bool:
+        """Readiness probe: can the database be opened and queried? Never raises."""
+        try:
+            conn = sqlite3.connect(self._path, timeout=2.0)
+            try:
+                conn.execute("SELECT 1 FROM usage LIMIT 1").fetchall()
+            finally:
+                conn.close()
+            return True
+        except (sqlite3.Error, OSError):
+            return False
+
     def global_usage(self) -> dict[str, Any]:
         return self.usage(GLOBAL_IDENTITY)
 

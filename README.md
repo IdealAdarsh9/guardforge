@@ -54,6 +54,7 @@ curl -X POST http://127.0.0.1:8000/chat -H "Content-Type: application/json" \
 
 | Variable | Default | Meaning |
 |---|---|---|
+| `APP_ENV` | `development` | `production` makes startup refuse missing/weak secrets and unsafe settings (see Deployment). The Docker image sets it to `production`. |
 | `GROQ_API_KEY` | none | Required for real answers. Never commit it. |
 | `OPENAI_MODEL` | `openai/gpt-oss-20b` | Model id sent to Groq. The name is kept for compatibility (the app uses the OpenAI SDK against Groq's OpenAI-compatible API). The model must support tool use if `ACTIONS_ENABLED=true`. |
 | `GROQ_BASE_URL` | `https://api.groq.com/openai/v1` | Override for a proxy or a test server. |
@@ -113,7 +114,7 @@ curl -X POST http://127.0.0.1:8000/chat -H "Content-Type: application/json" \
 | 429 | `error` | Rate limit or daily budget reached. Always has a `Retry-After` header (seconds). |
 | 502 | `error` | LLM failure or unusable LLM output. |
 | 500 | `error` | Unexpected internal error (details are logged, never returned). |
-| 503 | `error` | Fail closed: the limiter, budget store or a database failed, or all LLM slots are busy. The model is never called. |
+| 503 | `error` / `not_ready` | Fail closed (and `/ready` while a dependency is unavailable): the limiter, budget store or a database failed, or all LLM slots are busy. The model is never called. |
 
 `/approvals` endpoints additionally use: 403 (no permission, self-approval, or the requester lost the permission), 404 (actions disabled, or unknown or malformed id), 409 (already decided), 410 (expired).
 
@@ -215,6 +216,72 @@ curl -s localhost:8000/usage   -H "X-API-Key: <your key>"
 
 **Settings are validated at startup** (ranges such as limits >= 1, retries 0-3, concurrency 1-32, minute limit <= hour limit); an invalid value stops the app with a message naming the variable.
 
+## Deployment (Docker)
+
+> **Scope.** This is a single-host, single-container deployment. The image build and every container-level claim below were written without being able to pull the base image in the authoring sandbox; they are exercised by the CI `docker` job and by `tests/test_docker.py` (see "Verify it yourself"). The container is *hardened with sensible defaults, not certified as fully hardened*.
+
+**Prerequisites:** Docker (with Compose v2), a Groq API key, a TLS-terminating reverse proxy for anything beyond your own machine, and (optional) your own documents folder and permissions file.
+
+**1. Configure.** `cp .env.example .env` and set real values. `.env` is git-ignored and excluded from the image build; the container reads it at run time only. In production the app **refuses to start** (and prints only the variable name) unless all of these hold:
+
+| Required in production | Rule |
+|---|---|
+| `GROQ_API_KEY` | set, not a placeholder; `GROQ_BASE_URL` must be `https://` |
+| `AUTH_API_KEYS` | at least one key; each at least 16 characters, not a placeholder |
+| `LOG_HASH_SALT` | at least 16 characters, secret and stable |
+| `USAGE_DB`, `PERMISSIONS_FILE` | set explicitly (the image sets `/data/usage.db` and a default-deny policy); `APPROVALS_DB` and `NOTES_DIR` too if `ACTIONS_ENABLED=true` |
+| `RATE_LIMIT_ENABLED`, `BUDGETS_ENABLED` | must be `true` |
+
+Generate secrets with e.g. `python -c "import secrets; print(secrets.token_urlsafe(32))"`.
+
+**2. Build and start.**
+
+```bash
+docker compose up -d --build           # or: docker build -t guardforge . && docker run -d --name guardforge --env-file .env -e APP_ENV=production -p 127.0.0.1:8000:8000 -v guardforge-data:/data --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges:true guardforge
+docker compose logs -f guardforge      # view logs (one JSON line per request, logger app.access)
+docker compose stop                    # graceful: waits for in-flight requests (up to 25 s), then exits
+docker compose down                    # remove the container (the data volume stays)
+```
+
+**3. Check health and readiness.**
+
+```bash
+curl -s localhost:8000/health   # {"status":"ok"}      liveness: the process answers, nothing else is checked
+curl -s localhost:8000/ready    # {"status":"ready"} or 503 {"status":"not_ready"}
+```
+
+`/ready` checks only what is needed to serve requests: loaded index, configured model credentials (it never calls the model), the usage database (and the approvals database if actions are enabled), the permissions policy, and that the app is not shutting down. Both endpoints return fixed bodies (no paths, errors or component names; failures are logged server-side by component name once per change), are not charged to rate limits, and `/ready` caches its result for 2 seconds. `/metrics` and `/usage` still require authentication (and `/metrics` the metrics permission).
+
+**What the image does.** Python 3.12 slim, runtime dependencies from `requirements.txt` (pinned; `pytest` omitted) and the pinned spaCy model `en_core_web_lg-3.8.0`; runs as uid 10001 with no login shell; code is root-owned; `/data` (mode 700) is the only writable path; `.env`, `.git`, tests, evals, caches and reports are excluded; no secrets are baked in; one Uvicorn worker, no `--reload`, access log off; port 8000 only; a Docker `HEALTHCHECK` on `/health`. The image ships **sample documents** (`docs/`) and a **default-deny permissions file** (`{"users": {}}`), so nobody can read `/metrics` or approve actions until you mount your own: for example `-v ./permissions.json:/etc/guardforge/permissions.json:ro -e PERMISSIONS_FILE=/etc/guardforge/permissions.json` and `-v ./my-docs:/app/docs:ro` (or set `DOCS_DIR`). The compose file also sets a read-only root filesystem, drops all capabilities, sets `no-new-privileges`, and publishes the port on `127.0.0.1` only.
+
+**Persistent storage and backup.** Daily budgets, the operational audit and (if enabled) approvals live in SQLite under `/data` (named volume `guardforge-data`). Bind mounts must be writable by uid 10001 (`chown 10001:10001 dir`). Back up while the app is stopped, or use SQLite's online backup (`sqlite3 usage.db ".backup 'usage-backup.db'"`), never a bare copy of a live file; keep the file mode 600 and treat backups as sensitive. Restore by stopping the container, replacing the files, and starting it. Losing `usage.db` resets the day's counters (a budget bypass window) and the stored salt, so set `LOG_HASH_SALT` (required in production) to keep hashes comparable.
+
+**Reverse proxy and HTTPS.** Never expose the container directly to the internet or serve it over plain HTTP: API keys travel in a header. Terminate TLS at a reverse proxy (nginx, Caddy, a cloud load balancer) on the same host or private network, redirect HTTP to HTTPS, and keep the published port bound to loopback or a private network. For the rate limits to see real client addresses, tell Uvicorn which proxy to trust with `FORWARDED_ALLOW_IPS` (the proxy's IP, for example `-e FORWARDED_ALLOW_IPS=172.18.0.1`; the default is `127.0.0.1`, which does not match a proxy on a different container IP). Never use `*` unless the container is reachable only through the proxy, and configure the proxy to overwrite `X-Forwarded-For`. If this is wrong, either every client shares the proxy's single rate-limit identity or clients can spoof their address: check it with a test request.
+
+**Single process, single replica.** Rate limits, the failed-auth throttle, the tracked-identity cap and the LLM concurrency gate are in-memory and per process. The container deliberately runs one worker. **Running several workers or replicas multiplies every limit and gate, so horizontal scaling requires shared/distributed rate limiting and coordination (for example a shared store such as Redis) that this project does not provide.** Do not scale the service out until that exists. (Daily budgets are in SQLite on one host's volume and are likewise not designed for multiple hosts.)
+
+**Production security checklist.**
+- [ ] `APP_ENV=production`; real, unique `GROQ_API_KEY`, `AUTH_API_KEYS`, `LOG_HASH_SALT`; none of them in the image, the repository or CI.
+- [ ] HTTPS reverse proxy in front; port published to loopback/private network only.
+- [ ] `FORWARDED_ALLOW_IPS` set to the proxy's address (not `*`); proxy overwrites `X-Forwarded-For`.
+- [ ] Rate limits and budgets enabled (the app refuses to start otherwise); defaults reviewed against your traffic.
+- [ ] A real permissions file mounted; `metrics.read` and `approvals.decide` given only to trusted users.
+- [ ] `/data` on a persistent, access-restricted volume with a backup plan.
+- [ ] Your own documents and `acl.json` instead of the samples; container run as non-root (default), read-only root filesystem, no extra capabilities, not privileged.
+- [ ] Logs collected and access-controlled; Uvicorn access log left off (it contains client IPs).
+- [ ] A single replica.
+
+**Shutdown.** On SIGTERM Uvicorn stops accepting connections and waits up to 25 s for in-flight requests; then the app marks itself not ready and closes the model HTTP client. Every SQLite operation uses a short-lived connection and each budget reservation is one atomic transaction, so a stop between requests cannot leave usage accounting or the audit half-written. A request still running after the grace period is cut off by the container runtime (`docker stop -t` / compose `stop_grace_period`, 40 s here), and its already-reserved budget stays counted (budgets are never refunded).
+
+**Verify it yourself.**
+
+```bash
+python -m pytest -m "not live"                                   # includes tests/test_deploy.py (no Docker needed)
+python -m evals.run_eval --out reports                           # includes the deployment section
+docker compose config --quiet                                    # validates docker-compose.yml
+RUN_DOCKER_TESTS=1 python -m pytest tests/test_docker.py -ra     # builds the image and runs the container checks
+```
+
 ## Evaluation (deterministic, no API key)
 
 The tests above check that code does what it says. The evaluation measures how well the defenses work on **labeled cases**, and fails the build if a security property regresses.
@@ -238,6 +305,8 @@ It starts the **real application** (real startup, Presidio, guardrail, retrieval
 | No-LLM requests | blocked, malformed, bad-key, unauthorized and no-evidence requests; counts model calls | must be 0 (critical) |
 | Limits | `top_k`, `MAX_CONTEXT_CHARS`, chunk size, oversized files, even for a retriever that ignores them | critical |
 | Actions | 15 scenarios: permissions, approval, rejection, expiry, replay, concurrent approval, revoked permission, tampering, path safety, audit content | no unexpected execution (critical) |
+| Operational controls | Rate limits, anonymous/IP isolation, forged `X-Forwarded-For`, bad keys, concurrent budgets, fail-closed limiter/budget/database, body cap, LLM gate, metrics privacy | no limit overrun, no model call when limited or failing closed, no sensitive data in metrics/audit/logs (critical) |
+| Deployment | 12 unsafe production configs, readiness with a broken database, settings redaction, probes never call the model | unsafe config never accepted, probes leak nothing, `/metrics` stays protected (critical) |
 | Latency, size | p50/p95 per stage with the model stubbed; prompt size in characters | reported, not gated |
 
 Thresholds marked critical are release blockers. The rest are quality bars or **ceilings on documented gaps**: a ceiling may be lowered when the defense improves, never raised. Known gaps are labeled cases (`known_gap`), counted in the metrics and listed by ID in the report. They are not hidden behind `xfail`.

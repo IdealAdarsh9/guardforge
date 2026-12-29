@@ -62,6 +62,16 @@ def _get_client() -> OpenAI:
     )
 
 
+def close_client() -> None:
+    """Close the HTTP client if one was created (application shutdown). Never raises."""
+    try:
+        if _get_client.cache_info().currsize:
+            _get_client().close()
+            _get_client.cache_clear()
+    except Exception:  # shutdown must complete even if the client misbehaves (or is a test stub)
+        pass
+
+
 _RETRY_BACKOFF_SECONDS = 0.5  # patched to 0 in tests
 
 

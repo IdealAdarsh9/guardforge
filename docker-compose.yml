@@ -1,0 +1,30 @@
+# Single-host deployment of GuardForge: ONE container (in-memory rate limits assume one
+# process; do not scale this service). Put a TLS-terminating reverse proxy in front.
+#
+#   cp .env.example .env     # then fill in real values; .env is never committed or built in
+#   docker compose up -d --build
+services:
+  guardforge:
+    build: .
+    image: guardforge:latest
+    env_file:
+      - path: .env
+        required: false # absent -> the container refuses to start (production config check)
+    environment:
+      APP_ENV: production # wins over any APP_ENV=development copied from .env.example
+    ports:
+      - "127.0.0.1:8000:8000" # loopback only; the reverse proxy reaches it, the internet does not
+    volumes:
+      - guardforge-data:/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+    stop_grace_period: 40s
+
+volumes:
+  guardforge-data:

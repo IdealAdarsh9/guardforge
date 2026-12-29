@@ -71,3 +71,33 @@ jobs:
           path: ${{ runner.temp }}/eval-reports
           if-no-files-found: ignore
           retention-days: 14
+
+  # Builds the real image and starts it with obviously fake credentials (no secrets,
+  # no network calls to the model). Runs the opt-in tests in tests/test_docker.py:
+  # non-root user, /health and /ready, protected /metrics, guardrail active,
+  # graceful stop, refusal to start without secrets, nothing sensitive in the image.
+  docker:
+    name: Docker image build and smoke test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+      PIP_DISABLE_PIP_VERSION_CHECK: "1"
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Validate the compose file
+        run: docker compose config --quiet
+
+      - name: Set up Python 3.12 (only to run the container tests; pytest is the only package needed)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build the image and run the container tests
+        run: |
+          python -m pip install pytest==9.1.1
+          RUN_DOCKER_TESTS=1 python -m pytest tests/test_docker.py -p no:cacheprovider -ra

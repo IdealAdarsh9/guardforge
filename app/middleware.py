@@ -100,12 +100,20 @@ class BodyLimitMiddleware:
         await self.app(scope, limited_receive, send)
 
 
+# Liveness/readiness probes come from the orchestrator (often the same IP as real
+# proxied traffic). They return fixed bodies and touch nothing sensitive, so they are
+# not charged to any rate-limit bucket (/ready caches its result instead).
+PROBE_PATHS = frozenset({"/health", "/ready"})
+
+
 class RateLimitMiddleware:
     def __init__(self, app: ASGIApp):
         self.app = app
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        if scope.get("path") in PROBE_PATHS and scope.get("method") in ("GET", "HEAD"):
             return await self.app(scope, receive, send)
         state = _state(scope)
         limits: Limits | None = getattr(scope["app"].state, "limits", None)
@@ -216,6 +224,8 @@ class ObservabilityMiddleware:
     def _record(scope: Scope, state: dict, request_id: str, status: int, duration: float) -> None:
         try:
             outcome = state.get("outcome") or _classify(status)
+            if scope.get("path") in PROBE_PATHS and status < 400 and scope.get("method") in ("GET", "HEAD"):
+                return  # successful probes are neither traffic nor log noise
             limits = getattr(scope["app"].state, "limits", None)
             if limits is not None:
                 metrics = limits.metrics

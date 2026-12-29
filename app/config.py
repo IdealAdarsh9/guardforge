@@ -2,6 +2,7 @@
 
 import os
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from dotenv import load_dotenv
 
@@ -35,7 +36,13 @@ class Settings:
     approval_ttl_seconds: int
     max_pending_per_user: int
     allow_self_approval: bool
-    groq_api_key: str | None = None
+    # "development" (default) or "production". Production refuses to start unless the
+    # settings listed in validate_settings() are present and safe.
+    app_env: str = "development"
+    # Names (from _TRACKED_FOR_PRODUCTION) that were set explicitly in the environment,
+    # so production never silently falls back to a development default.
+    explicit: frozenset[str] = frozenset()
+    groq_api_key: str | None = field(default=None, repr=False)
     # Maps client API key -> user id. Never log or return this.
     api_keys: dict[str, str] = field(default_factory=dict, repr=False)
 
@@ -119,13 +126,20 @@ def _env_float(name: str, default: float) -> float:
     return value
 
 
+_TRACKED_FOR_PRODUCTION = ("USAGE_DB", "APPROVALS_DB", "NOTES_DIR", "PERMISSIONS_FILE", "DOCS_DIR")
+_PLACEHOLDER_PREFIXES = ("your-", "your_", "changeme", "change-me", "example")
+_MIN_SECRET_LENGTH = 16
+
+
 def get_settings() -> Settings:
     """Read settings at call time so tests can change environment variables."""
     return Settings(
+        app_env=os.getenv("APP_ENV", "development").strip().lower(),
+        explicit=frozenset(n for n in _TRACKED_FOR_PRODUCTION if (os.getenv(n) or "").strip()),
         groq_api_key=os.getenv("GROQ_API_KEY") or None,
         groq_base_url=os.getenv("GROQ_BASE_URL", GROQ_DEFAULT_BASE_URL),
         openai_model=os.getenv("OPENAI_MODEL", "openai/gpt-oss-20b"),
-        llm_timeout_seconds=float(os.getenv("LLM_TIMEOUT_SECONDS", "20")),
+        llm_timeout_seconds=_env_float("LLM_TIMEOUT_SECONDS", 20.0),
         spacy_model=os.getenv("SPACY_MODEL", "en_core_web_lg"),
         max_question_chars=int(os.getenv("MAX_QUESTION_CHARS", "2000")),
         docs_dir=os.getenv("DOCS_DIR", "docs"),
@@ -214,4 +228,49 @@ def validate_settings(settings: Settings | None = None) -> Settings:
         raise ConfigError("MAX_BODY_BYTES must be at least MAX_QUESTION_CHARS")
     if not settings.metrics_permission:
         raise ConfigError("METRICS_PERMISSION must not be empty")
+    if settings.app_env not in ("development", "production"):
+        raise ConfigError("APP_ENV must be 'development' or 'production'")
+    if settings.app_env == "production":
+        _validate_production(settings)
     return settings
+
+
+def _is_placeholder(value: str) -> bool:
+    return value.strip().lower().startswith(_PLACEHOLDER_PREFIXES)
+
+
+def _validate_production(settings: Settings) -> None:
+    """Refuse to start in production with missing, placeholder or unsafe settings.
+
+    Messages name the variable only, never a value.
+    """
+    # Credentials.
+    if not settings.groq_api_key:
+        raise ConfigError("GROQ_API_KEY is required when APP_ENV=production")
+    if _is_placeholder(settings.groq_api_key):
+        raise ConfigError("GROQ_API_KEY still holds a placeholder value")
+    if not settings.groq_base_url.lower().startswith("https://"):
+        raise ConfigError("GROQ_BASE_URL must use https:// when APP_ENV=production")
+    # Authentication: at least one key, and none that is short or a placeholder.
+    if not settings.api_keys:
+        raise ConfigError("AUTH_API_KEYS is required when APP_ENV=production")
+    for api_key in settings.api_keys:
+        if len(api_key) < _MIN_SECRET_LENGTH or _is_placeholder(api_key):
+            raise ConfigError(f"AUTH_API_KEYS: every key must be at least {_MIN_SECRET_LENGTH} characters and not a placeholder")
+    # Identity hashes must be stable and secret (not regenerated per database).
+    if not settings.log_hash_salt or len(settings.log_hash_salt) < _MIN_SECRET_LENGTH or _is_placeholder(settings.log_hash_salt):
+        raise ConfigError(f"LOG_HASH_SALT is required when APP_ENV=production (at least {_MIN_SECRET_LENGTH} characters)")
+    # The protective controls may not be switched off in production.
+    if not settings.rate_limit_enabled:
+        raise ConfigError("RATE_LIMIT_ENABLED must be true when APP_ENV=production")
+    if not settings.budgets_enabled:
+        raise ConfigError("BUDGETS_ENABLED must be true when APP_ENV=production")
+    # Durable state must be placed deliberately, not in a relative development default.
+    required = ["USAGE_DB", "PERMISSIONS_FILE"]
+    if settings.actions_enabled:
+        required += ["APPROVALS_DB", "NOTES_DIR"]
+    for name in required:
+        if name not in settings.explicit:
+            raise ConfigError(f"{name} must be set explicitly when APP_ENV=production")
+    if settings.metrics_enabled and not Path(settings.permissions_file).is_file():
+        raise ConfigError("PERMISSIONS_FILE does not exist (it decides who may read /metrics)")

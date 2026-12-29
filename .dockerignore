@@ -1,0 +1,20 @@
+# Keep secrets, history, caches and development-only files out of the image.
+.git
+.gitignore
+.github
+.env
+.env.*
+!.env.example
+.venv
+venv
+__pycache__
+*.pyc
+.pytest_cache
+data
+reports
+tests
+evals
+/*.md
+Dockerfile
+docker-compose.yml
+.dockerignore

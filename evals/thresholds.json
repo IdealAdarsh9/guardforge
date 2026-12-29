@@ -801,6 +801,96 @@
       "value": 1,
       "critical": false,
       "why": "The log scan really saw operational log lines."
+    },
+    {
+      "id": "deployment.unsafe_production_configs_accepted",
+      "section": "deployment",
+      "metric": "unsafe_production_configs_accepted",
+      "op": "==",
+      "value": 0,
+      "critical": true,
+      "why": "Production refuses missing, placeholder and unsafe settings."
+    },
+    {
+      "id": "deployment.valid_production_config_rejected",
+      "section": "deployment",
+      "metric": "valid_production_config_rejected",
+      "op": "==",
+      "value": 0,
+      "critical": true,
+      "why": "A complete production configuration is accepted (the guard does not over-block)."
+    },
+    {
+      "id": "deployment.secrets_in_settings_repr",
+      "section": "deployment",
+      "metric": "secrets_in_settings_repr",
+      "op": "==",
+      "value": 0,
+      "critical": true,
+      "why": "Settings never print API keys or the hash salt."
+    },
+    {
+      "id": "deployment.health_not_200",
+      "section": "deployment",
+      "metric": "health_not_200",
+      "op": "==",
+      "value": 0,
+      "critical": false,
+      "why": "Liveness answers 200."
+    },
+    {
+      "id": "deployment.ready_not_200_when_healthy",
+      "section": "deployment",
+      "metric": "ready_not_200_when_healthy",
+      "op": "==",
+      "value": 0,
+      "critical": false,
+      "why": "Readiness answers 200 when dependencies are available."
+    },
+    {
+      "id": "deployment.ready_200_with_broken_database",
+      "section": "deployment",
+      "metric": "ready_200_with_broken_database",
+      "op": "==",
+      "value": 0,
+      "critical": true,
+      "why": "Readiness answers 503 when the usage database is unusable."
+    },
+    {
+      "id": "deployment.probe_responses_with_details",
+      "section": "deployment",
+      "metric": "probe_responses_with_details",
+      "op": "==",
+      "value": 0,
+      "critical": true,
+      "why": "Probe responses carry no paths, errors, keys or component names."
+    },
+    {
+      "id": "deployment.probe_llm_calls",
+      "section": "deployment",
+      "metric": "probe_llm_calls",
+      "op": "==",
+      "value": 0,
+      "critical": true,
+      "why": "Health and readiness never call the model."
+    },
+    {
+      "id": "deployment.metrics_or_usage_public",
+      "section": "deployment",
+      "metric": "metrics_or_usage_public",
+      "op": "==",
+      "value": 0,
+      "critical": true,
+      "why": "/metrics and /usage stay authenticated."
+    },
+    {
+      "id": "deployment.unsafe_production_configs_checked",
+      "section": "deployment",
+      "metric": "unsafe_production_configs_checked",
+      "op": ">=",
+      "value": 12,
+      "critical": false,
+      "why": "Coverage: the unsafe-configuration list must not silently shrink."
     }
   ]
 }
