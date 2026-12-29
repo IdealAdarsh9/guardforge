@@ -12,6 +12,19 @@ POST /chat
   6. Output validation     size/type, images removed, schema       -> 502 on failure
   7. PII redaction         Microsoft Presidio                      -> 200 {"answer", "status", "sources"}
 ```
+## Architecture & Security Workflows
+
+### End-to-End Request Security Flow
+
+![GuardForge request security flow](assets/diagrams/image1.png)
+
+### GuardForge System Architecture
+
+![GuardForge system architecture](assets/diagrams/image3.png)
+
+### Controlled Action & Human Approval Flow
+
+![GuardForge action approval flow](assets/diagrams/image2.png)
 
 A blocked request never reaches retrieval or the LLM. A question with no readable, relevant documents is answered with a fixed message and **no LLM call**. Every response has the same shape: `{"answer": "...", "status": "ok" | "blocked" | "error", "sources": [...]}`.
 
