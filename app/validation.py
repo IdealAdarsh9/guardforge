@@ -5,6 +5,7 @@ from collections.abc import Sequence
 
 from pydantic import ValidationError
 
+from app import telemetry
 from app.pii import redact_pii
 from app.schemas import MAX_ANSWER_CHARS, ChatResponse, Source
 
@@ -31,14 +32,18 @@ def build_response(raw_answer: object, sources: Sequence[Source] = ()) -> ChatRe
     Fails closed: if anything is wrong we raise instead of returning
     unredacted or malformed text.
     """
-    if not isinstance(raw_answer, str) or not raw_answer.strip():
-        raise InvalidOutputError("output is not a non-empty string")
-    # Check size first so we never run PII analysis on a huge payload.
-    if len(raw_answer) > MAX_ANSWER_CHARS:
-        raise InvalidOutputError("output is too long")
+    with telemetry.stage("output_validation"):
+        if not isinstance(raw_answer, str) or not raw_answer.strip():
+            telemetry.output_validation_failed("not_string")
+            raise InvalidOutputError("output is not a non-empty string")
+        # Check size first so we never run PII analysis on a huge payload.
+        if len(raw_answer) > MAX_ANSWER_CHARS:
+            telemetry.output_validation_failed("too_long")
+            raise InvalidOutputError("output is too long")
 
-    redacted = redact_pii(strip_images(raw_answer))
-    try:
-        return ChatResponse(answer=redacted, status="ok", sources=list(sources))
-    except ValidationError:
-        raise InvalidOutputError("output failed schema validation") from None
+        redacted = redact_pii(strip_images(raw_answer))
+        try:
+            return ChatResponse(answer=redacted, status="ok", sources=list(sources))
+        except ValidationError:
+            telemetry.output_validation_failed("schema")
+            raise InvalidOutputError("output failed schema validation") from None

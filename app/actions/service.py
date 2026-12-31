@@ -15,6 +15,7 @@ from pathlib import Path
 
 from fastapi import Request
 
+from app import telemetry
 from app.actions.approvals import ActionRecord, ApprovalStore, PendingLimitReached
 from app.actions.permissions import PermissionPolicy, load_permissions
 from app.actions.registry import TOOLS, ToolSpec, arguments_hash, canonical_json
@@ -150,6 +151,7 @@ def _propose_one(runtime: ActionsRuntime, principal: Principal, call: ToolCall) 
         reject("pending_limit")
         return None
     logger.info("Action %s proposed: tool=%s user=%s", action_id, spec.name, principal.user_id)
+    telemetry.approval_required(spec.name)
     return PendingAction(
         action_id=action_id, tool=spec.name, summary=spec.summarize(prepared), expires_at=iso(expires_at)
     )
@@ -174,4 +176,5 @@ def run_approved(runtime: ActionsRuntime, record: ActionRecord) -> str:
         arguments = spec.args_model.model_validate_json(record.args_json)
     except ValueError:
         raise ActionExecutionError("invalid_arguments") from None
-    return spec.execute(record.requester, arguments, Path(get_settings().notes_dir))
+    with telemetry.stage("action"):
+        return spec.execute(record.requester, arguments, Path(get_settings().notes_dir))

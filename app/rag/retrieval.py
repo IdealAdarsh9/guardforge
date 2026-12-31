@@ -17,6 +17,7 @@ from collections import Counter
 from collections.abc import Collection, Sequence
 from typing import Protocol
 
+from app import telemetry
 from app.auth import Principal
 from app.rag.access import AccessPolicy
 from app.rag.ingestion import Chunk
@@ -69,7 +70,9 @@ class KeywordRetriever:
     ) -> list[Chunk]:
         # 1. Authorization FIRST. Everything below only ever sees chunks the
         #    principal may read, so private text cannot influence ranking either.
-        candidates = [c for c in self._chunks if self._policy.can_read(principal, c.doc_id)]
+        with telemetry.stage("rag_acl"):
+            candidates = [c for c in self._chunks if self._policy.can_read(principal, c.doc_id)]
+        telemetry.rag_denied(len(self._chunks) - len(candidates))  # a count only, never document ids
         # 2. A caller-supplied id list can only NARROW the authorized set.
         if document_ids is not None:
             wanted = set(document_ids)

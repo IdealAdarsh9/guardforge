@@ -48,6 +48,23 @@ jobs:
       - name: Run the pytest suite
         run: python -m pytest -m "not live" -p no:cacheprovider -ra
 
+      # Step 9: the observability tests again by name, so a failure is easy to spot. They are
+      # in-process only: no Prometheus, collector or Alertmanager, and no credentials.
+      - name: Run the observability tests
+        if: ${{ !cancelled() }}
+        run: python -m pytest tests/test_observability.py -p no:cacheprovider -q
+
+      # The example monitoring files must at least be valid YAML (not checked against a live Prometheus).
+      - name: Validate the monitoring example files
+        if: ${{ !cancelled() }}
+        run: |
+          python - <<'PY'
+          import pathlib, yaml
+          for path in sorted(pathlib.Path("monitoring").glob("*.yml")):
+              yaml.safe_load(path.read_text())
+              print("valid YAML:", path)
+          PY
+
       # Exits non-zero if ANY threshold in evals/thresholds.json fails, which fails the job.
       # `!cancelled()` runs this even if pytest failed, so one run shows every problem.
       # Reports go to the runner's temp folder, never into the repository checkout.

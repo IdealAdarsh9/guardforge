@@ -19,6 +19,7 @@ from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
+from app import telemetry
 from app.actions.approvals import ActionNotFound, ActionNotPending, ActionRecord
 from app.actions.permissions import DECIDE_APPROVALS
 from app.actions.registry import TOOLS
@@ -120,6 +121,7 @@ def approve(action_id: str, request: Request, runtime: Runtime):
         return who
     if not runtime.policy.has(who, DECIDE_APPROVALS):
         runtime.store.audit("approval_denied", actor=who.user_id, detail="no_permission")
+        telemetry.approval_decision("denied")
         return _error(403, "You are not allowed to approve actions.")
     if not _ACTION_ID.fullmatch(action_id):
         return _error(404, "No such action.")
@@ -131,6 +133,7 @@ def approve(action_id: str, request: Request, runtime: Runtime):
         runtime.store.audit(
             "approval_denied", action_id=action_id, actor=who.user_id, tool=record.tool, detail="self_approval"
         )
+        telemetry.approval_decision("denied")
         return _error(403, "You cannot approve an action you requested yourself.")
 
     try:
@@ -153,6 +156,7 @@ def approve(action_id: str, request: Request, runtime: Runtime):
         return _error(500, "The action could not be completed.")
 
     runtime.store.finish(action_id, ok=True, result=result)
+    telemetry.approval_decision("approved")
     final = runtime.store.get(action_id)
     return ActionResultResponse(
         answer="Action approved and executed.", status="ok", action=_view(final) if final else None
@@ -177,6 +181,7 @@ def reject(action_id: str, request: Request, runtime: Runtime):
         runtime.store.audit(
             "approval_denied", action_id=action_id, actor=who.user_id, tool=record.tool, detail="no_permission"
         )
+        telemetry.approval_decision("denied")
         return _error(403, "You are not allowed to reject this action.")
     try:
         rejected = runtime.store.reject(action_id, who.user_id or "")
@@ -184,6 +189,7 @@ def reject(action_id: str, request: Request, runtime: Runtime):
         return _error(404, "No such action.")
     except ActionNotPending as exc:
         return _not_pending(exc)
+    telemetry.approval_decision("rejected")
     final = runtime.store.get(rejected.id)
     return ActionResultResponse(
         answer="Action rejected.", status="ok", action=_view(final) if final else None

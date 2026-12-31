@@ -17,6 +17,7 @@ from typing import Any
 
 import time
 
+from app import telemetry
 from openai import APIConnectionError, APITimeoutError, InternalServerError, OpenAI, OpenAIError, Timeout
 
 from app.config import get_settings
@@ -88,6 +89,7 @@ def _complete(messages: list[dict[str, str]], tools: Sequence[dict[str, Any]] | 
         request["tool_choice"] = "auto"
     client = _get_client()
     attempt = 0
+    started = time.perf_counter()
     while True:
         try:
             response = client.chat.completions.create(**request)
@@ -95,19 +97,24 @@ def _complete(messages: list[dict[str, str]], tools: Sequence[dict[str, Any]] | 
         except OpenAIError as exc:
             # Retry only quick, transient failures. Never a timeout (it already waited
             # the full time) and never a 429 (retrying would amplify throttling).
-            retryable = isinstance(exc, (APIConnectionError, InternalServerError)) and not isinstance(
-                exc, APITimeoutError
-            )
+            is_timeout = isinstance(exc, APITimeoutError)
+            retryable = isinstance(exc, (APIConnectionError, InternalServerError)) and not is_timeout
             if retryable and attempt < settings.llm_max_retries:
                 attempt += 1
+                telemetry.llm_retry()
                 time.sleep(_RETRY_BACKOFF_SECONDS)
                 continue
+            telemetry.llm_call_finished("timeout" if is_timeout else "failure", time.perf_counter() - started)
             # Only the exception class name is kept (e.g. "APITimeoutError").
             raise LLMError(type(exc).__name__) from None
 
     if not response.choices:
+        telemetry.llm_call_finished("failure", time.perf_counter() - started)
         raise LLMError("LLM returned no choices")
-    return response.choices[0].message
+    message = response.choices[0].message
+    # Output tokens are ESTIMATED from the text length (characters / 4), like the budget.
+    telemetry.llm_call_finished("success", time.perf_counter() - started, len(getattr(message, "content", None) or ""))
+    return message
 
 
 def generate_answer(question: str, context: Sequence[Chunk] = ()) -> str | None:

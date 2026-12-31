@@ -65,6 +65,11 @@ def wait_for(port: int, path: str, want: int, seconds: int = 120):
 
 @pytest.fixture(scope="module")
 def image():
+    existing_image = os.getenv("GUARDFORGE_TEST_IMAGE")
+    if existing_image:
+        yield existing_image
+        return
+
     docker("build", "-t", IMAGE, str(ROOT))
     yield IMAGE
     docker("rmi", "-f", IMAGE, check=False)

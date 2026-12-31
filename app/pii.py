@@ -11,6 +11,7 @@ from presidio_analyzer import AnalyzerEngine
 from presidio_analyzer.nlp_engine import NlpEngineProvider
 from presidio_anonymizer import AnonymizerEngine
 
+from app import telemetry
 from app.config import get_settings
 
 # Only look for these entity types. Fewer types means fewer false positives.
@@ -60,5 +61,6 @@ def redact_pii(text: str) -> str:
         entities=ENTITIES,
         score_threshold=SCORE_THRESHOLD,
     )
+    telemetry.pii_detected([f.entity_type for f in findings])  # entity TYPES only, never the text
     # Presidio's default operator replaces each finding with "<ENTITY_TYPE>".
     return anonymizer.anonymize(text=text, analyzer_results=findings).text

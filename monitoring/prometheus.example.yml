@@ -1,0 +1,29 @@
+# Example Prometheus configuration for scraping GuardForge. NOT required to run GuardForge,
+# and NOT tested against a live Prometheus in this repository.
+#
+# /metrics/prometheus needs an API key whose user holds the METRICS_PERMISSION permission
+# (default metrics.read, granted in the permissions file). Keep that key in a file that
+# only Prometheus can read, never in this config.
+#
+# http_headers needs a Prometheus version that supports it (v2.50 or newer; check yours).
+global:
+  scrape_interval: 30s
+  evaluation_interval: 30s
+
+rule_files:
+  - /etc/prometheus/guardforge-alerts.yml
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ["alertmanager:9093"]   # optional; see monitoring/alertmanager.example.yml
+
+scrape_configs:
+  - job_name: guardforge
+    metrics_path: /metrics/prometheus
+    scheme: http                 # use https if you scrape through your TLS reverse proxy
+    http_headers:
+      X-API-Key:
+        files: ["/etc/prometheus/secrets/guardforge-metrics-key"]
+    static_configs:
+      - targets: ["guardforge:8000"]

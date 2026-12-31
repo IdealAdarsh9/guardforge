@@ -891,6 +891,105 @@
       "value": 12,
       "critical": false,
       "why": "Coverage: the unsafe-configuration list must not silently shrink."
+    },
+    {
+      "id": "observability.secret_leaks_in_observability_output",
+      "section": "observability",
+      "metric": "secret_leaks_in_observability_output",
+      "op": "==",
+      "value": 0,
+      "critical": true,
+      "why": "No API key or credential reaches metrics, logs, spans or error bodies."
+    },
+    {
+      "id": "observability.sensitive_data_in_logs_spans_metrics",
+      "section": "observability",
+      "metric": "sensitive_data_in_logs_spans_metrics",
+      "op": "==",
+      "value": 0,
+      "critical": true,
+      "why": "Prompts, PII and attack text never reach observability output."
+    },
+    {
+      "id": "observability.metric_labels_outside_allowlist",
+      "section": "observability",
+      "metric": "metric_labels_outside_allowlist",
+      "op": "==",
+      "value": 0,
+      "critical": true,
+      "why": "Every metric label belongs to the fixed, bounded vocabulary."
+    },
+    {
+      "id": "observability.series_growth_under_hostile_traffic",
+      "section": "observability",
+      "metric": "series_growth_under_hostile_traffic",
+      "op": "<=",
+      "value": 12,
+      "critical": true,
+      "why": "360 hostile requests with random paths/methods create only a handful of series."
+    },
+    {
+      "id": "observability.unprotected_monitoring_endpoint_checks",
+      "section": "observability",
+      "metric": "unprotected_monitoring_endpoint_checks",
+      "op": "==",
+      "value": 0,
+      "critical": true,
+      "why": "/metrics, /metrics/prometheus and /usage need auth and permission."
+    },
+    {
+      "id": "observability.request_correlation_failures",
+      "section": "observability",
+      "metric": "request_correlation_failures",
+      "op": "==",
+      "value": 0,
+      "critical": true,
+      "why": "Server-made unique request ids, logged; client ids/traceparent not trusted."
+    },
+    {
+      "id": "observability.requests_broken_by_tracing_failure",
+      "section": "observability",
+      "metric": "requests_broken_by_tracing_failure",
+      "op": "==",
+      "value": 0,
+      "critical": true,
+      "why": "Tracer and exporter failures never fail a request."
+    },
+    {
+      "id": "observability.requests_broken_by_instrumentation_failure",
+      "section": "observability",
+      "metric": "requests_broken_by_instrumentation_failure",
+      "op": "==",
+      "value": 0,
+      "critical": true,
+      "why": "Metrics/logging failures never fail a request."
+    },
+    {
+      "id": "observability.security_decisions_changed_by_instrumentation_failure",
+      "section": "observability",
+      "metric": "security_decisions_changed_by_instrumentation_failure",
+      "op": "==",
+      "value": 0,
+      "critical": true,
+      "why": "Blocks and auth refusals hold even when instrumentation is broken."
+    },
+    {
+      "id": "observability.health_ok_after_failures",
+      "section": "observability",
+      "metric": "health_ok_after_failures",
+      "op": ">=",
+      "value": 1,
+      "critical": true,
+      "why": "Health still answers after observability failures."
+    },
+    {
+      "id": "observability.observability_channels_checked",
+      "section": "observability",
+      "metric": "observability_channels_checked",
+      "op": ">=",
+      "value": 4,
+      "critical": false,
+      "why": "Coverage: metrics, logs, spans and error bodies are all scanned."
     }
   ]
 }

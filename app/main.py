@@ -8,7 +8,7 @@ from typing import Annotated
 
 from fastapi import Depends, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 
 from app.actions.registry import tool_schema
 from app.actions.routes import router as approvals_router
@@ -31,7 +31,10 @@ from app.limits import (
     estimate_tokens,
     prompt_chars,
 )
+from app import telemetry
 from app.health import readiness
+from app.logging_config import configure_logging, register_secrets
+from app.telemetry import Telemetry
 from app.llm_service import LLMError, close_client, generate_answer, generate_answer_with_actions
 from app.middleware import (
     BODY_TOO_LARGE_MESSAGE,
@@ -48,7 +51,10 @@ from app.rag.pipeline import RagPipeline, build_pipeline, empty_pipeline
 from app.schemas import ChatRequest, ChatResponse, Source
 from app.validation import InvalidOutputError, build_response
 
-logging.basicConfig(level=logging.INFO)
+try:
+    configure_logging(get_settings())
+except Exception:  # bad logging settings are reported properly by validate_settings at startup
+    logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 NO_INFORMATION_ANSWER = (
@@ -107,13 +113,24 @@ def _prune_old_records(limits: Limits, actions: ActionsRuntime | None) -> None:
 async def lifespan(app: FastAPI):
     # Invalid operational settings stop the application from starting.
     settings = validate_settings()
-    warm_up()
-    app.state.shutting_down = False
-    app.state.ready_cache = None
-    app.state.limits = build_limits(settings)
-    if app.state.limits.budget_failed:
-        logger.error("Could not open the usage database: LLM requests will be refused (fail closed)")
-    app.state.rag = _load_pipeline()
+    configure_logging(settings)
+    register_secrets(settings)  # exact secret values are redacted from every log line
+    app.state.telemetry = Telemetry(settings)
+    telemetry.register_routes({r.path for r in app.routes if hasattr(r, "path")})
+    token = telemetry.activate(app.state.telemetry)  # startup events (index build) are counted too
+    try:
+        warm_up()
+        app.state.shutting_down = False
+        app.state.ready_cache = None
+        app.state.limits = build_limits(settings)
+        if app.state.limits.budget_failed:
+            logger.error("Could not open the usage database: LLM requests will be refused (fail closed)")
+        app.state.rag = _load_pipeline()
+    except BaseException:
+        app.state.telemetry.shutdown()  # do not leave an exporter thread behind a failed start
+        raise
+    finally:
+        telemetry.deactivate(token)
     app.state.actions = _load_actions()
     app.state.permissions = _load_permissions()
     _prune_old_records(app.state.limits, app.state.actions)
@@ -125,6 +142,7 @@ async def lifespan(app: FastAPI):
         # SQLite transactions on short-lived connections, so nothing is left half-written.
         app.state.shutting_down = True
         close_client()
+        app.state.telemetry.shutdown()  # flushes the bounded span queue, stops the exporter thread
         logger.info("Shut down cleanly")
 
 
@@ -182,6 +200,7 @@ async def handle_database_error(request: Request, exc: sqlite3.Error):
 
 @app.exception_handler(RequestValidationError)
 async def handle_invalid_request(_request: Request, _exc: RequestValidationError):
+    telemetry.span_event("input_validation", result="failed")
     # The default handler echoes the user's input back; we return a fixed message.
     return _error(
         422,
@@ -202,8 +221,11 @@ def chat(
     caller = caller_of(http_request)  # established (and rate-limited) by the middleware
     # 1. Input guardrail: after Pydantic validation, BEFORE retrieval or any LLM
     #    call. Only the decision, rule ids and length are logged, never the text.
-    verdict = check_input(request.question)
+    telemetry.span_event("input_validation", result="ok")  # schema validation ran before this handler
+    with telemetry.stage("input_security"):
+        verdict = check_input(request.question)
     http_request.state.decision = verdict.decision.value
+    telemetry.guardrail_result(verdict.decision.value, [f.category for f in verdict.findings])
     if verdict.decision is not Decision.ALLOW:
         logger.warning(
             "Input guardrail: decision=%s rules=%s length=%d",
@@ -233,12 +255,13 @@ def chat(
         # 3. Retrieve only what this principal may read. Unauthorized or
         #    quarantined text never reaches the model.
         settings = get_settings()
-        chunks = rag.retrieve(
-            request.question,
-            principal,
-            top_k=settings.retrieval_top_k,
-            max_chars=settings.max_context_chars,
-        )
+        with telemetry.stage("rag_retrieve"):
+            chunks = rag.retrieve(
+                request.question,
+                principal,
+                top_k=settings.retrieval_top_k,
+                max_chars=settings.max_context_chars,
+            )
         logger.info(
             "Retrieval: authenticated=%s chunks=%s",
             not principal.is_anonymous,
@@ -265,20 +288,23 @@ def chat(
         denied = _admit_llm_call(http_request, caller, estimate)
         if denied is not None:
             return denied
+        telemetry.llm_input_tokens(estimate - settings.llm_max_output_tokens)
         try:
-            if not tools:
-                # The normal path (and the only one when actions are disabled).
-                raw_answer = generate_answer(request.question, chunks)
-            else:
-                # Tools path: the model may PROPOSE an action. A proposal is only
-                # recorded as "pending"; nothing runs until an approver approves it.
-                result = generate_answer_with_actions(request.question, chunks, tool_schemas)
+            with telemetry.stage("llm_request"):
+                if not tools:
+                    # The normal path (and the only one when actions are disabled).
+                    raw_answer = generate_answer(request.question, chunks)
+                else:
+                    # Tools path: the model may PROPOSE an action. A proposal is only
+                    # recorded as "pending"; nothing runs until an approver approves it.
+                    result = generate_answer_with_actions(request.question, chunks, tool_schemas)
         finally:
             http_request.app.state.limits.gate.release()
         if not tools:
             return build_response(raw_answer, sources)
         has_text = bool(result.text and result.text.strip())
         if not has_text and not result.tool_calls:
+            telemetry.output_validation_failed("no_content")
             raise InvalidOutputError("model returned neither text nor a tool call")
         # Validate and redact the answer FIRST, so a bad answer cannot leave an
         # orphaned pending action behind.
@@ -325,6 +351,7 @@ def _admit_llm_call(http_request: Request, caller, estimate: int) -> JSONRespons
     except BudgetExceeded as exc:
         limits.gate.release()
         state.outcome = "budget_exceeded"
+        telemetry.budget_rejected(exc.scope)
         limits.budget.audit_event("budget_exceeded", caller.identity_hash, "/chat", exc.scope)
         return _error(
             429,
@@ -332,6 +359,7 @@ def _admit_llm_call(http_request: Request, caller, estimate: int) -> JSONRespons
             headers={"Retry-After": str(exc.retry_after)},
         )
     except Exception:  # BudgetUnavailable, or anything unexpected: deny (fail closed)
+        telemetry.budget_rejected("unavailable")
         limits.gate.release()
         state.outcome = "unavailable"
         return _error(503, "The service is temporarily unavailable. Please try again later.")
@@ -359,20 +387,30 @@ def usage(http_request: Request):
     }
 
 
-@app.get("/metrics")
-def metrics(http_request: Request):
-    """Aggregate, privacy-safe counters. 404 when disabled; needs METRICS_PERMISSION."""
+def _metrics_access_denied(http_request: Request, *, prometheus: bool) -> JSONResponse | None:
+    """Shared gate for both metrics endpoints: disabled -> 404, no/bad key -> 401, no permission -> 403."""
     settings = get_settings()
-    if not settings.metrics_enabled:
-        return JSONResponse(status_code=404, content=error_body("/metrics", "Not found."))
+    path = "/metrics/prometheus" if prometheus else "/metrics"
+    if not settings.metrics_enabled or (prometheus and not settings.prometheus_enabled):
+        return JSONResponse(status_code=404, content=error_body(path, "Not found."))
     caller = caller_of(http_request)
     if caller.auth_failed:
-        return JSONResponse(status_code=401, content=error_body("/metrics", "Invalid or unrecognized API key."))
+        return JSONResponse(status_code=401, content=error_body(path, "Invalid or unrecognized API key."))
     if caller.principal.is_anonymous:
-        return JSONResponse(status_code=401, content=error_body("/metrics", "Authentication required."))
+        return JSONResponse(status_code=401, content=error_body(path, "Authentication required."))
     policy: PermissionPolicy = http_request.app.state.permissions
     if not policy.has(caller.principal, settings.metrics_permission):
-        return JSONResponse(status_code=403, content=error_body("/metrics", "You are not allowed to view metrics."))
+        return JSONResponse(status_code=403, content=error_body(path, "You are not allowed to view metrics."))
+    return None
+
+
+@app.get("/metrics")
+def metrics(http_request: Request):
+    """Aggregate, privacy-safe counters (JSON). 404 when disabled; needs METRICS_PERMISSION."""
+    denied = _metrics_access_denied(http_request, prometheus=False)
+    if denied is not None:
+        return denied
+    settings = get_settings()
     limits: Limits = http_request.app.state.limits
     snapshot = limits.metrics.snapshot()
     snapshot["gauges"] = {
@@ -391,3 +429,27 @@ def metrics(http_request: Request):
             pass
     snapshot["status"] = "ok"
     return snapshot
+
+
+@app.get("/metrics/prometheus")
+def metrics_prometheus(http_request: Request):
+    """The same data plus HTTP/security/LLM/stage metrics in Prometheus text format.
+
+    Same authentication and permission as /metrics. Labels come from fixed vocabularies
+    only (app/telemetry.py); no user, IP, key, document or prompt value is ever a label.
+    """
+    denied = _metrics_access_denied(http_request, prometheus=True)
+    if denied is not None:
+        return denied
+    tele: Telemetry | None = getattr(http_request.app.state, "telemetry", None)
+    if tele is None:
+        return JSONResponse(status_code=503, content=error_body("/metrics/prometheus", "Metrics are unavailable."))
+    limits: Limits = http_request.app.state.limits
+
+    def refresh(prom) -> None:
+        prom.llm_in_flight.set(limits.gate.in_flight)
+        prom.tracked.set(limits.rate.tracked() if limits.rate else 0)
+        prom.ready.set(1 if readiness(http_request.app) else 0)
+
+    body, content_type = tele.prom.render(refresh)
+    return Response(content=body, media_type=content_type)

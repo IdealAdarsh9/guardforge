@@ -1,0 +1,108 @@
+# Example Prometheus alert rules for GuardForge. Thresholds are starting points: tune
+# them to your traffic. Every expression uses only the bounded GuardForge metrics
+# (no user, IP, key, document or prompt data exists in them), and the annotations are
+# fixed text, so alerts cannot carry private content.
+#
+# Load with:   rule_files: ["/etc/prometheus/guardforge-alerts.yml"]
+# Check with:  promtool check rules monitoring/alerts.yml   (not run in this repository's CI)
+groups:
+  - name: guardforge.availability
+    rules:
+      - alert: GuardForgeScrapeFailing
+        # `up` is created by Prometheus itself, so this also fires if the app is down or
+        # if the scrape credentials stop working (401/403).
+        expr: up{job="guardforge"} == 0
+        for: 2m
+        labels: {severity: critical}
+        annotations:
+          summary: "GuardForge metrics cannot be scraped"
+          description: "The application is down, unreachable, or the scrape credentials are rejected."
+
+      - alert: GuardForgeNotReady
+        expr: guardforge_ready == 0
+        for: 2m
+        labels: {severity: critical}
+        annotations:
+          summary: "GuardForge readiness checks are failing"
+          description: "/ready reports not_ready (usage database, index, credentials or permissions policy). See the server log for the component name."
+
+  - name: guardforge.http
+    rules:
+      - alert: GuardForgeHighErrorRate
+        expr: |
+          sum(rate(guardforge_http_requests_total{status=~"5.."}[5m]))
+            / clamp_min(sum(rate(guardforge_http_requests_total[5m])), 1e-9) > 0.05
+          and sum(rate(guardforge_http_requests_total[5m])) > 0.05
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "More than 5% of GuardForge responses are 5xx"
+          description: "Server-side errors (including 502/503 from the model, budget store or limiter) have been elevated for 10 minutes."
+
+      - alert: GuardForgeHighLatency
+        expr: |
+          histogram_quantile(0.95,
+            sum by (le) (rate(guardforge_http_request_duration_seconds_bucket{route="/chat"}[5m]))) > 10
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "p95 /chat latency above 10 seconds"
+          description: "Check guardforge_stage_duration_seconds by stage to see whether retrieval, the model or output validation is slow."
+
+  - name: guardforge.llm
+    rules:
+      - alert: GuardForgeRepeatedLLMFailures
+        expr: increase(guardforge_llm_requests_total{outcome="failure"}[10m]) >= 5
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "Repeated model API failures"
+          description: "Five or more failed model calls in 10 minutes. Possible provider outage, bad credentials or network problem."
+
+      - alert: GuardForgeLLMTimeoutSpike
+        expr: increase(guardforge_llm_requests_total{outcome="timeout"}[10m]) >= 3
+        labels: {severity: warning}
+        annotations:
+          summary: "Model API timeouts"
+          description: "Three or more model calls timed out in 10 minutes (timeouts are never retried)."
+
+  - name: guardforge.controls
+    rules:
+      - alert: GuardForgeExcessiveRateLimiting
+        expr: sum(rate(guardforge_rate_limit_rejections_total[5m])) > 1
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "Sustained rate-limit rejections"
+          description: "More than one request per second is being refused by rate limits. Possible abuse, a misconfigured proxy (all clients sharing one IP) or limits set too low."
+
+      - alert: GuardForgeUnusualSecurityBlocks
+        expr: |
+          sum(rate(guardforge_input_blocks_total[5m])) > 0.1
+          and sum(rate(guardforge_input_blocks_total[5m])) > 3 * sum(rate(guardforge_input_blocks_total[6h]))
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "Input-guardrail blocks well above the recent baseline"
+          description: "Possible prompt-injection campaign. Compare guardforge_input_blocks_total by category."
+
+      - alert: GuardForgeBudgetExhausted
+        expr: increase(guardforge_budget_rejections_total{scope="identity"}[15m]) > 0
+        labels: {severity: info}
+        annotations:
+          summary: "A user or anonymous IP reached its daily budget"
+          description: "Requests were refused by a per-identity daily budget (the identity is intentionally not in the metric)."
+
+      - alert: GuardForgeGlobalBudgetExhausted
+        expr: increase(guardforge_budget_rejections_total{scope=~"global|unavailable"}[5m]) > 0
+        labels: {severity: critical}
+        annotations:
+          summary: "The global daily budget is exhausted or the budget store is failing"
+          description: "All model requests are being refused until the next UTC day or until the usage database recovers."
+
+      - alert: GuardForgeObservabilityErrors
+        expr: increase(guardforge_observability_errors_total[15m]) > 0
+        labels: {severity: info}
+        annotations:
+          summary: "Instrumentation failures were contained"
+          description: "Metrics, tracing or logging raised errors (the application kept serving). Check the exporter and logging configuration."

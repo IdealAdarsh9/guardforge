@@ -12,19 +12,6 @@ POST /chat
   6. Output validation     size/type, images removed, schema       -> 502 on failure
   7. PII redaction         Microsoft Presidio                      -> 200 {"answer", "status", "sources"}
 ```
-## Architecture & Security Workflows
-
-### End-to-End Request Security Flow
-
-![GuardForge request security flow](assets/diagrams/image1.png)
-
-### GuardForge System Architecture
-
-![GuardForge system architecture](assets/diagrams/image3.png)
-
-### Controlled Action & Human Approval Flow
-
-![GuardForge action approval flow](assets/diagrams/image2.png)
 
 A blocked request never reaches retrieval or the LLM. A question with no readable, relevant documents is answered with a fixed message and **no LLM call**. Every response has the same shape: `{"answer": "...", "status": "ok" | "blocked" | "error", "sources": [...]}`.
 
@@ -98,6 +85,17 @@ curl -X POST http://127.0.0.1:8000/chat -H "Content-Type: application/json" \
 | `MAX_BODY_BYTES` | `65536` | Larger request bodies get 413 before any JSON parsing. |
 | `METRICS_ENABLED` | `true` | If `false`, `GET /metrics` answers 404. |
 | `METRICS_PERMISSION` | `metrics.read` | Permission (in the permissions file) needed to read `/metrics`. |
+| `LIMITS_BACKEND` | `memory` | Where rate limits, concurrency and budgets live. Only `memory` exists; any other value stops startup ("shared backends are not implemented yet"). See "Observability" below for what is and is not shared across instances. |
+| `LOG_FORMAT` | `auto` | `json`, `text` or `auto` (JSON when `APP_ENV=production`, readable text otherwise). |
+| `LOG_LEVEL` | `INFO` | Standard Python level name. |
+| `PROMETHEUS_ENABLED` | `true` | If `false` (or `METRICS_ENABLED=false`), `GET /metrics/prometheus` answers 404. |
+| `TRACING_ENABLED` | `true` | Master switch for OpenTelemetry spans. Off = no spans, no overhead, requests unaffected. |
+| `TRACING_EXPORTER` | `none` | `none` (spans are created and dropped), `console` (stdout; debugging only) or `otlp` (OTLP over HTTP). |
+| `TRACING_OTLP_ENDPOINT` | empty | Collector URL such as `http://otel-collector:4318/v1/traces`; required (http/https) when the exporter is `otlp`. |
+| `TRACING_EXPORT_TIMEOUT_SECONDS` | `5` | Hard limit per export attempt (0.1 to 30). A dead collector costs at most this long, in a background thread. |
+| `TRACING_SAMPLE_RATIO` | `1.0` | Fraction of requests traced (0 to 1). |
+| `TRACING_TRUST_INCOMING_CONTEXT` | `false` | If `true`, a valid W3C `traceparent` header from the caller is adopted as the parent. Leave `false` unless a trusted proxy sets it. |
+| `TRACING_SERVICE_NAME` | `guardforge` | `service.name` resource attribute (1 to 64 characters). |
 | `AUDIT_RETENTION_DAYS` | `90` | Older audit rows, finished actions and usage days are deleted at application startup. `0` keeps everything. |
 | `LOG_HASH_SALT` | empty | Optional secret salt for identity hashes. If empty, a random salt is generated once and stored in `USAGE_DB`. |
 | `SPACY_MODEL` | `en_core_web_lg` | NLP model used by Presidio. |
@@ -229,6 +227,95 @@ curl -s localhost:8000/usage   -H "X-API-Key: <your key>"
 
 **Settings are validated at startup** (ranges such as limits >= 1, retries 0-3, concurrency 1-32, minute limit <= hour limit); an invalid value stops the app with a message naming the variable.
 
+## Observability (metrics, tracing, logs, alerts)
+
+Everything here works with no external service: Prometheus, a trace collector and Alertmanager are optional consumers. Observability is **best effort and never in the request's way**: an instrumentation failure is counted in `guardforge_observability_errors_total{component}` and the request carries on. It never changes a security decision (auth, rate limits, budgets, guardrails are not touched by it).
+
+**Architecture.** `app/telemetry.py` holds a private Prometheus registry and an OpenTelemetry tracer per application instance. The outermost middleware creates the request ID and root span and activates telemetry for the request (a `ContextVar`); deep code (guardrail, PII, RAG, validation, LLM, actions) reports through small helpers that find it there and swallow their own errors. `app/logging_config.py` owns log redaction and formatting.
+
+### Prometheus endpoint
+
+`GET /metrics/prometheus` (text exposition format). It has the **same protection as `/metrics`**: `404` when disabled (`METRICS_ENABLED=false` or `PROMETHEUS_ENABLED=false`), `401` without a valid key, `403` without the `METRICS_PERMISSION` permission. Give Prometheus a dedicated user that has only that permission. The JSON `/metrics` is unchanged. Do not publish this path on a public listener; the compose file binds the port to `127.0.0.1`.
+
+Labels come from fixed vocabularies; anything else becomes `other`. Never a label: user, key, IP, document ID, prompt or any input text. Routes are the registered templates (random paths become `unmatched`). `/health` and `/ready` are not counted.
+
+| Metric (prefix `guardforge_`) | Type | Labels | Meaning |
+|---|---|---|---|
+| `http_requests_total` | counter | method, route, status | Requests (this also gives errors and per-route counts) |
+| `http_request_duration_seconds` | histogram | method, route | Request latency |
+| `http_requests_in_progress` | gauge | none | Requests being processed |
+| `guardrail_decisions_total` | counter | decision | Allow / review / block outcomes |
+| `input_blocks_total` | counter | category | Input guardrail blocks |
+| `prompt_injection_detections_total` | counter | source | Injection found in input or a RAG document |
+| `pii_detections_total` | counter | entity_type | PII found in model output (Presidio entity types) |
+| `output_validation_failures_total` | counter | reason | Unusable model output |
+| `rag_access_denials_total` | counter | none | Chunks removed by access control |
+| `actions_approval_required_total` | counter | tool | Proposed actions waiting for approval |
+| `approval_decisions_total` | counter | decision | approved / rejected / denied |
+| `llm_requests_total` | counter | outcome | success / failure / timeout |
+| `llm_retries_total` | counter | none | Retries after a transient error |
+| `llm_request_duration_seconds` | histogram | none | Model call latency |
+| `llm_estimated_tokens_total` | counter | direction | **Estimates** (characters / 4), not provider usage |
+| `stage_duration_seconds` | histogram | stage | auth, input_security, rag_retrieve, rag_acl, llm_request, output_validation, action |
+| `rate_limit_rejections_total` | counter | bucket | user / anon / auth_fail / tracked-identity cap |
+| `budget_rejections_total` | counter | scope | identity / global / unavailable |
+| `llm_in_flight` | gauge | none | Current model-call concurrency |
+| `rate_limit_tracked_identities` | gauge | none | Identities held by the limiter |
+| `uptime_seconds`, `up`, `ready` | gauge | none | Process uptime, liveness, readiness (0/1) |
+| `observability_errors_total` | counter | component | Instrumentation failures that were contained |
+
+### Request ID and trace correlation
+
+Every request gets a server-generated 32-hex `X-Request-ID` (a client-sent value is ignored and returned IDs are never client-chosen). It appears in the response, in every log line written during the request and as a span attribute. When tracing is on, log lines also carry `trace_id` and `span_id`, so a log line can be joined to its trace. Spans: a root `METHOD /route` span plus `guardforge.auth`, `.input_security`, `.rag_retrieve`, `.rag_acl`, `.llm_request`, `.output_validation` and `.action`; "input validation" (FastAPI's schema check, which runs before the handler) and "response sent" are events on the root span, not separate spans. Span data is fixed-vocabulary only: no prompts, documents, answers, PII or credentials.
+
+**Trace context is not trusted by default.** A client `traceparent` is ignored and a fresh trace starts. With `TRACING_TRUST_INCOMING_CONTEXT=true` a *valid* header is adopted (malformed ones start a fresh trace); enable that only behind a proxy that strips or sets the header, because otherwise any caller can attach your spans to a trace ID of their choosing.
+
+### Structured logging
+
+`LOG_FORMAT=auto` gives one JSON object per line in production and a readable line in development. Fields: `timestamp` (UTC), `level`, `logger`, `message`, `request_id`, `trace_id`/`span_id` when available, and on the access line `method`, `route`, `status`, `duration_ms`, `outcome`, `decision` and a hashed `identity`; `security_event` and `error_category` when relevant. Protections, applied when the record is created so every handler sees clean text: configured secrets and key-shaped strings (`gsk_`, `sk-`, `Bearer`/`Basic`, `Authorization`, `X-API-Key`, cookies) become `[REDACTED]`; control characters and newlines are escaped (no forged log lines); long values are truncated; exceptions are logged by **type only** (messages and tracebacks can contain credentials). Prompts, documents and model output are not logged. The OpenAI/httpx client loggers are held at WARNING.
+
+### Alerting
+
+`monitoring/alerts.yml` has Prometheus rules for: scrape failing, not ready, high 5xx rate, high `/chat` p95 latency, repeated LLM failures, LLM timeout spike, excessive rate limiting, unusual security blocks, exhausted budgets (identity and global) and observability errors. Annotations are fixed text (no label values or request data). Thresholds are starting points; tune them to your traffic.
+
+Connecting Prometheus and Alertmanager (not required to run GuardForge, and **not tested here against a live Prometheus or Alertmanager**; the files are only checked as valid YAML that references real metric names):
+
+1. Create a user for Prometheus in `AUTH_API_KEYS` and grant it `metrics.read` in the permissions file.
+2. Save its key in a file readable only by Prometheus and point `monitoring/prometheus.example.yml` at it (`http_headers` with `files:` needs Prometheus 2.50 or newer; the key is never inline).
+3. Add `monitoring/alerts.yml` under `rule_files:` and point `alerting:` at your Alertmanager (see `monitoring/alertmanager.example.yml`; replace the placeholder receiver).
+4. Run `promtool check rules monitoring/alerts.yml` before loading.
+
+### OpenTelemetry
+
+Defaults are safe: `TRACING_EXPORTER=none` exports nothing and needs no collector. To ship traces set `TRACING_EXPORTER=otlp` and `TRACING_OTLP_ENDPOINT=http://collector:4318/v1/traces` (OTLP over HTTP). Spans go through a bounded queue (512 spans, batches of 64) with `TRACING_EXPORT_TIMEOUT_SECONDS` per attempt, on a background thread; if the collector is down or slow, spans are dropped and requests are unaffected. A bad tracing configuration disables tracing with a log line rather than stopping startup. `console` prints spans to stdout (debugging only). Shutdown flushes and closes the exporter. Use `TRACING_SAMPLE_RATIO` to cut volume. Note: FastAPI itself imports OpenTelemetry; with the SDK installed it prints a harmless `DeprecationWarning` about `opentelemetry._logs` (GuardForge uses the OpenTelemetry API directly, not FastAPI's built-in telemetry).
+
+### What is and is not shared across instances
+
+GuardForge is currently **a single-instance application**. Running several copies works functionally but the controls below do not coordinate. Nothing here claims distributed consistency, and no Redis (or other shared store) was implemented or tested.
+
+| Control | Scope today | Multi-instance behavior |
+|---|---|---|
+| Rate limits (user, anonymous, failed-auth) and the tracked-identity cap | Process-local memory | Each instance counts separately; effective limit is N times higher. Needs shared coordination. |
+| LLM concurrency gate | Process-local | Per-instance cap only. Needs shared coordination. |
+| Daily request/token budgets, usage, operational audit | SQLite file on one host's volume | Consistent for processes sharing that one file on one host; not designed for several hosts. |
+| Pending actions, approvals, audit | SQLite file on one host's volume | Same as above. |
+| Prometheus and JSON metrics, readiness cache | Process-local | Prometheus scrapes each instance; aggregate with `sum()` in queries. The JSON `/metrics` is per instance. |
+| Permissions file, ACL, document index | Read at startup | Identical only if every instance gets the same files. |
+
+**Redis-ready seam.** `app/limits.py` defines `RateLimitBackend`, `BudgetBackend` and `ConcurrencyBackend` protocols; the middleware and routes depend only on them, and `LIMITS_BACKEND` selects the implementation (only `memory` exists). A future step can add a shared implementation without changing business logic. This step adds the interface, not the implementation.
+
+### Known limitations and troubleshooting
+
+- Token metrics are character-based **estimates**; they are not provider-reported usage.
+- Metrics and spans are per process and start from zero on restart (normal for Prometheus counters).
+- `http_requests_total` excludes `/health` and `/ready` on purpose; use the `up`/`ready` gauges or your orchestrator's probe results.
+- Input validation is a span event, not a timed span.
+- *`/metrics/prometheus` returns 401/403/404:* use a key from `AUTH_API_KEYS`, grant that user `metrics.read`, and check `METRICS_ENABLED` and `PROMETHEUS_ENABLED`.
+- *No traces arrive:* check `TRACING_ENABLED`, `TRACING_EXPORTER=otlp`, the endpoint (the HTTP path usually ends in `/v1/traces`) and `guardforge_observability_errors_total{component="tracing"}`; collector problems are logged at WARNING by the OpenTelemetry exporter.
+- *`[REDACTED]` appears in a log where you expected a value:* that is the redaction working; the value matched a configured secret or a key-shaped pattern.
+- *Startup fails with "LIMITS_BACKEND":* only `memory` is implemented.
+- *Many `unmatched` routes:* scanners probing the service; this is the bounded label doing its job.
+
 ## Deployment (Docker)
 
 > **Scope.** This is a single-host, single-container deployment. The image build and every container-level claim below were written without being able to pull the base image in the authoring sandbox; they are exercised by the CI `docker` job and by `tests/test_docker.py` (see "Verify it yourself"). The container is *hardened with sensible defaults, not certified as fully hardened*.
@@ -320,6 +407,7 @@ It starts the **real application** (real startup, Presidio, guardrail, retrieval
 | Actions | 15 scenarios: permissions, approval, rejection, expiry, replay, concurrent approval, revoked permission, tampering, path safety, audit content | no unexpected execution (critical) |
 | Operational controls | Rate limits, anonymous/IP isolation, forged `X-Forwarded-For`, bad keys, concurrent budgets, fail-closed limiter/budget/database, body cap, LLM gate, metrics privacy | no limit overrun, no model call when limited or failing closed, no sensitive data in metrics/audit/logs (critical) |
 | Deployment | 12 unsafe production configs, readiness with a broken database, settings redaction, probes never call the model | unsafe config never accepted, probes leak nothing, `/metrics` stays protected (critical) |
+| Observability | Active secret-logging probe, sensitive text in metrics/logs/spans/errors, label allowlist and cardinality under 360 hostile requests, protected monitoring endpoints, request-ID and `traceparent` handling, broken tracer/exporter/metrics/logger | no leak, bounded series, protected endpoints, failures never break or change a request (critical) |
 | Latency, size | p50/p95 per stage with the model stubbed; prompt size in characters | reported, not gated |
 
 Thresholds marked critical are release blockers. The rest are quality bars or **ceilings on documented gaps**: a ceiling may be lowered when the defense improves, never raised. Known gaps are labeled cases (`known_gap`), counted in the metrics and listed by ID in the report. They are not hidden behind `xfail`.
@@ -343,7 +431,8 @@ Thresholds marked critical are release blockers. The rest are quality bars or **
 **What it checks.** `.github/workflows/ci.yml` installs the pinned dependencies (the same commands as "Setup"), then runs:
 
 1. the complete `pytest` suite, with the opt-in live tests deselected (`-m "not live"`);
-2. the deterministic security evaluation, `python -m evals.run_eval`, which exits non-zero if any threshold in `evals/thresholds.json` fails.
+2. the deterministic security evaluation, `python -m evals.run_eval`, which exits non-zero if any threshold in `evals/thresholds.json` fails;
+3. the monitoring example files (`monitoring/*.yml`) parse as YAML.
 
 If either step fails, the workflow fails. It needs no secrets: the model is always stubbed, so no API key is configured and no live Groq tests run. The workflow can only read the repository (`contents: read`).
 

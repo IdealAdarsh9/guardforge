@@ -1,0 +1,13 @@
+# Minimal Alertmanager example (optional; GuardForge does not need it). Replace the
+# placeholder receiver with your own. GuardForge alerts contain fixed text and bounded
+# labels only, so they carry no prompts, documents, credentials or personal data.
+route:
+  receiver: ops-webhook
+  group_by: [alertname, severity]
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
+receivers:
+  - name: ops-webhook
+    webhook_configs:
+      - url: "https://alerts.example.invalid/hook"   # placeholder: set your own endpoint

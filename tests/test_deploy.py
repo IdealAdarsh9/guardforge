@@ -324,7 +324,6 @@ def test_only_the_application_port_is_exposed():
     assert re.findall(r"^EXPOSE\s+(.+)$", dockerfile(), re.M) == ["8000"]
 
 
-
 def test_the_image_pins_the_spacy_model_and_leaves_test_tools_out():
     text = dockerfile()
     assert re.search(
@@ -334,7 +333,6 @@ def test_the_image_pins_the_spacy_model_and_leaves_test_tools_out():
         text,
     )
     assert "pytest" in text and "sed '/^pytest==/d'" in text
-
 
 
 def test_the_image_does_not_ship_the_development_permissions_sample():

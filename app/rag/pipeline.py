@@ -19,6 +19,7 @@ from collections.abc import Collection
 from dataclasses import dataclass, replace
 from pathlib import Path
 
+from app import telemetry
 from app.auth import Principal
 from app.guardrails import Decision, scan_untrusted_text
 from app.rag.access import AccessPolicy, load_access_manifest
@@ -96,6 +97,7 @@ def quarantine_suspicious_chunks(chunks: list[Chunk]) -> list[Chunk]:
                     chunk.doc_name,
                     ",".join(verdict.rule_ids),
                 )
+                telemetry.injection_detected("rag_document")
                 continue
             if verdict.decision is Decision.REVIEW:
                 logger.warning(
@@ -104,6 +106,7 @@ def quarantine_suspicious_chunks(chunks: list[Chunk]) -> list[Chunk]:
                     chunk.doc_name,
                     ",".join(verdict.rule_ids),
                 )
+                telemetry.injection_detected("rag_document")
                 # Keep it for answering, but remember it was suspicious so the
                 # /chat flow never offers tools for a request that uses it.
                 chunk = replace(chunk, suspicious=True)

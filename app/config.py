@@ -56,6 +56,9 @@ class Settings:
     rate_limit_auth_fail_per_minute: int = 10
     rate_limit_auth_fail_per_hour: int = 50
     rate_limit_max_tracked: int = 10000
+    # Where operational controls keep their state. Only "memory" exists (rate limits and
+    # the concurrency gate are per process; budgets are SQLite on one host).
+    limits_backend: str = "memory"
     # Durable (SQLite) daily budgets, counted per UTC calendar day.
     budgets_enabled: bool = True
     usage_db: str = "data/usage.db"
@@ -77,6 +80,17 @@ class Settings:
     metrics_enabled: bool = True
     metrics_permission: str = "metrics.read"
     audit_retention_days: int = 90
+    # Observability (Step 9). Nothing here needs an external service to start.
+    log_format: str = "auto"  # auto = json in production, readable text otherwise
+    log_level: str = "INFO"
+    prometheus_enabled: bool = True  # GET /metrics/prometheus (still needs METRICS_ENABLED)
+    tracing_enabled: bool = True
+    tracing_exporter: str = "none"  # none | console | otlp
+    tracing_otlp_endpoint: str = ""
+    tracing_export_timeout_seconds: float = 5.0
+    tracing_sample_ratio: float = 1.0
+    tracing_trust_incoming_context: bool = False
+    tracing_service_name: str = "guardforge"
     # Optional secret salt for identity hashes in logs/metrics/audit (else a random
     # per-database salt is generated and stored).
     log_hash_salt: str | None = field(default=None, repr=False)
@@ -163,6 +177,7 @@ def get_settings() -> Settings:
         rate_limit_auth_fail_per_minute=_env_int("RATE_LIMIT_AUTH_FAIL_PER_MINUTE", 10),
         rate_limit_auth_fail_per_hour=_env_int("RATE_LIMIT_AUTH_FAIL_PER_HOUR", 50),
         rate_limit_max_tracked=_env_int("RATE_LIMIT_MAX_TRACKED", 10000),
+        limits_backend=os.getenv("LIMITS_BACKEND", "memory").strip().lower(),
         budgets_enabled=_env_bool("BUDGETS_ENABLED", True),
         usage_db=os.getenv("USAGE_DB", "data/usage.db"),
         budget_user_daily_requests=_env_int("BUDGET_USER_DAILY_REQUESTS", 500),
@@ -182,6 +197,16 @@ def get_settings() -> Settings:
         metrics_permission=os.getenv("METRICS_PERMISSION", "metrics.read").strip(),
         audit_retention_days=_env_int("AUDIT_RETENTION_DAYS", 90),
         log_hash_salt=os.getenv("LOG_HASH_SALT") or None,
+        log_format=os.getenv("LOG_FORMAT", "auto").strip().lower(),
+        log_level=os.getenv("LOG_LEVEL", "INFO").strip().upper(),
+        prometheus_enabled=_env_bool("PROMETHEUS_ENABLED", True),
+        tracing_enabled=_env_bool("TRACING_ENABLED", True),
+        tracing_exporter=os.getenv("TRACING_EXPORTER", "none").strip().lower(),
+        tracing_otlp_endpoint=os.getenv("TRACING_OTLP_ENDPOINT", "").strip(),
+        tracing_export_timeout_seconds=_env_float("TRACING_EXPORT_TIMEOUT_SECONDS", 5.0),
+        tracing_sample_ratio=_env_float("TRACING_SAMPLE_RATIO", 1.0),
+        tracing_trust_incoming_context=_env_bool("TRACING_TRUST_INCOMING_CONTEXT", False),
+        tracing_service_name=os.getenv("TRACING_SERVICE_NAME", "guardforge").strip(),
     )
 
 
@@ -210,6 +235,8 @@ _RANGES: tuple[tuple[str, float, float], ...] = (
     ("llm_max_retries", 0, 3),
     ("max_body_bytes", 1024, 10485760),
     ("audit_retention_days", 0, 36500),
+    ("tracing_export_timeout_seconds", 0.1, 30),
+    ("tracing_sample_ratio", 0.0, 1.0),
 )
 
 
@@ -228,6 +255,19 @@ def validate_settings(settings: Settings | None = None) -> Settings:
         raise ConfigError("MAX_BODY_BYTES must be at least MAX_QUESTION_CHARS")
     if not settings.metrics_permission:
         raise ConfigError("METRICS_PERMISSION must not be empty")
+    if settings.limits_backend != "memory":
+        raise ConfigError("LIMITS_BACKEND must be 'memory' (shared backends are not implemented yet)")
+    if settings.log_format not in ("auto", "json", "text"):
+        raise ConfigError("LOG_FORMAT must be auto, json or text")
+    if settings.log_level not in ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"):
+        raise ConfigError("LOG_LEVEL must be DEBUG, INFO, WARNING, ERROR or CRITICAL")
+    if settings.tracing_exporter not in ("none", "console", "otlp"):
+        raise ConfigError("TRACING_EXPORTER must be none, console or otlp")
+    if settings.tracing_enabled and settings.tracing_exporter == "otlp":
+        if not settings.tracing_otlp_endpoint.lower().startswith(("http://", "https://")):
+            raise ConfigError("TRACING_OTLP_ENDPOINT must be an http(s) URL when TRACING_EXPORTER=otlp")
+    if not settings.tracing_service_name or len(settings.tracing_service_name) > 64:
+        raise ConfigError("TRACING_SERVICE_NAME must be 1-64 characters")
     if settings.app_env not in ("development", "production"):
         raise ConfigError("APP_ENV must be 'development' or 'production'")
     if settings.app_env == "production":

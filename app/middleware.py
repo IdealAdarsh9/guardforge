@@ -23,6 +23,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.auth import ANONYMOUS, AuthError, authenticate
 from app.config import get_settings
+from app import telemetry
 from app.limits import Caller, Limits, RateLimited
 from app.schemas import ChatResponse
 
@@ -120,10 +121,11 @@ class RateLimitMiddleware:
         try:
             if limits is None:
                 raise RuntimeError("limits not initialised")  # fail closed
-            try:
-                principal, failed = authenticate(_header(scope, b"x-api-key")), False
-            except AuthError:
-                principal, failed = ANONYMOUS, True
+            with telemetry.stage("auth"):
+                try:
+                    principal, failed = authenticate(_header(scope, b"x-api-key")), False
+                except AuthError:
+                    principal, failed = ANONYMOUS, True
             # request.client.host only: uvicorn replaces it from X-Forwarded-For
             # only for peers listed in FORWARDED_ALLOW_IPS. We never parse the header.
             client = scope.get("client")
@@ -144,6 +146,7 @@ class RateLimitMiddleware:
                     limits.rate.hit(bucket, identity)
                 except RateLimited as exc:
                     state["outcome"] = "rate_limited"
+                    telemetry.rate_limited(bucket)
                     if limits.budget:
                         limits.budget.audit_event("rate_limited", hashed, _route_label(scope), bucket)
                     return await _respond(
@@ -193,6 +196,25 @@ def _classify(status: int) -> str:
     }.get(status, "other")
 
 
+def _incoming_context(scope: Scope, tele: "telemetry.Telemetry"):
+    """Parent context from a client's `traceparent`, ONLY when explicitly trusted.
+
+    By default a client cannot choose or join our trace ids (it could otherwise forge
+    correlation or flood one trace). When trusted, the W3C propagator validates the
+    header format; a malformed header yields no context (a fresh root trace).
+    """
+    if not tele.tracing.trust_incoming:
+        return None
+    try:
+        from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
+
+        carrier = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers", [])
+                   if k in (b"traceparent", b"tracestate")}
+        return TraceContextTextMapPropagator().extract(carrier)
+    except Exception:
+        return None
+
+
 class ObservabilityMiddleware:
     def __init__(self, app: ASGIApp):
         self.app = app
@@ -205,6 +227,31 @@ class ObservabilityMiddleware:
         state = _state(scope)
         state["request_id"] = request_id
         status = 500
+        is_probe = scope.get("path") in PROBE_PATHS and scope.get("method") in ("GET", "HEAD")
+
+        tele = getattr(scope["app"].state, "telemetry", None)
+        token = telemetry.activate(tele)
+        id_token = telemetry.request_id_var.set(request_id)
+        if not is_probe:
+            telemetry.http_started()
+        span_cm = None
+        span = None
+        if tele is not None and tele.tracing.enabled and not is_probe:
+            try:
+                from opentelemetry import trace
+
+                span = tele.tracing.tracer.start_span(
+                    f"{scope.get('method', '')} request",
+                    context=_incoming_context(scope, tele),
+                    kind=trace.SpanKind.SERVER,
+                )
+                span_cm = trace.use_span(span, end_on_exit=False)
+                span_cm.__enter__()
+                span.set_attribute("guardforge.request_id", request_id)
+                span.set_attribute("http.request.method", scope.get("method", "")[:10])
+            except Exception:
+                tele.obs_error("tracing")
+                span_cm = span = None
 
         async def send_with_id(message: Message) -> None:
             nonlocal status
@@ -218,13 +265,36 @@ class ObservabilityMiddleware:
         try:
             await self.app(scope, receive, send_with_id)
         finally:
-            self._record(scope, state, request_id, status, time.monotonic() - started)
+            duration = time.monotonic() - started
+            self._record(scope, state, request_id, status, duration, is_probe, span)
+            if span_cm is not None:
+                try:
+                    span_cm.__exit__(None, None, None)
+                    span.end()
+                except Exception:
+                    tele.obs_error("tracing")  # type: ignore[union-attr]
+            telemetry.request_id_var.reset(id_token)
+            telemetry.deactivate(token)
 
     @staticmethod
-    def _record(scope: Scope, state: dict, request_id: str, status: int, duration: float) -> None:
+    def _record(scope: Scope, state: dict, request_id: str, status: int, duration: float,
+                is_probe: bool, span: object) -> None:
         try:
             outcome = state.get("outcome") or _classify(status)
-            if scope.get("path") in PROBE_PATHS and status < 400 and scope.get("method") in ("GET", "HEAD"):
+            route_obj = scope.get("route")
+            route = getattr(route_obj, "path", None) or "unmatched"
+            if not is_probe:  # probes are not counted (and never incremented in-progress)
+                telemetry.http_finished(scope.get("method", ""), route, status, duration)
+            if span is not None:
+                try:
+                    span.update_name(f"{scope.get('method', '')} {route}")  # type: ignore[attr-defined]
+                    span.set_attribute("http.route", route)  # type: ignore[attr-defined]
+                    span.set_attribute("http.response.status_code", status)  # type: ignore[attr-defined]
+                    span.set_attribute("guardforge.outcome", outcome)  # type: ignore[attr-defined]
+                    span.add_event("response.sent", {"status": status})  # type: ignore[attr-defined]
+                except Exception:
+                    pass
+            if is_probe and status < 400:
                 return  # successful probes are neither traffic nor log noise
             limits = getattr(scope["app"].state, "limits", None)
             if limits is not None:
@@ -234,21 +304,25 @@ class ObservabilityMiddleware:
                 if counter:
                     metrics.inc(counter)
                 metrics.observe_latency(duration)
-            route = scope.get("route")
-            access_logger.info(
-                json.dumps(
-                    {
-                        "event": "request",
-                        "request_id": request_id,
-                        "method": scope.get("method", ""),
-                        "route": getattr(route, "path", None) or "unmatched",
-                        "status": status,
-                        "outcome": outcome,
-                        "decision": state.get("decision"),
-                        "duration_ms": round(duration * 1000, 2),
-                        "identity": state.get("identity"),
-                    }
-                )
-            )
+            fields = {
+                "event": "request",
+                "request_id": request_id,
+                "method": scope.get("method", ""),
+                "route": route,
+                "status": status,
+                "outcome": outcome,
+                "decision": state.get("decision"),
+                "duration_ms": round(duration * 1000, 2),
+                "identity": state.get("identity"),
+            }
+            extra = {"structured": dict(fields)}
+            if outcome in ("blocked", "rate_limited", "budget_exceeded", "auth_failure"):
+                extra["security_event"] = outcome
+            access_logger.info(json.dumps(fields), extra=extra)
         except Exception:  # observability must never break a request
-            pass
+            try:
+                tele = getattr(scope["app"].state, "telemetry", None)
+                if tele is not None:
+                    tele.obs_error("logging")
+            except Exception:
+                pass

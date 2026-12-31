@@ -282,3 +282,57 @@ def test_detects_secrets_printed_by_settings(monkeypatch, harness):
 
     monkeypatch.setattr(Settings, "__repr__", lambda self: " ".join(str(getattr(self, f.name)) for f in fields(self)))
     assert sections.deployment(harness)["metrics"]["secrets_in_settings_repr"] > 0
+
+
+# --- Step 9 sensitivity ----------------------------------------------------------------------------
+
+
+def _obs(harness):
+    return sections.observability(harness)["metrics"]
+
+
+def test_observability_eval_passes_on_the_real_app(harness):
+    metrics = _obs(harness)
+    checks = run_eval.evaluate_thresholds({"observability": {"metrics": metrics}}, THRESHOLDS)
+    assert [c for c in checks if c["section"] == "observability" and not c["passed"]] == []
+
+
+def test_detects_secrets_reaching_logs(monkeypatch, harness):
+    from app import logging_config
+
+    monkeypatch.setattr(logging_config, "redact", lambda text: text)
+    metrics = _obs(harness)
+    assert metrics["secret_leaks_in_observability_output"] > 0 or metrics["sensitive_data_in_logs_spans_metrics"] > 0
+
+
+def test_detects_user_text_used_as_a_metric_label(monkeypatch, harness):
+    from app import telemetry
+
+    class _Everything(set):
+        def __contains__(self, item):
+            return True
+
+    import itertools
+
+    counter, original = itertools.count(), telemetry.http_finished
+    # A regression that labels by something request-specific (raw path, id) instead of the route template.
+    monkeypatch.setattr(telemetry, "_known_routes", _Everything())
+    monkeypatch.setattr(
+        telemetry, "http_finished", lambda method, route, status, seconds: original(method, f"{route}/{next(counter)}", status, seconds)
+    )
+    metrics = _obs(harness)
+    assert metrics["series_growth_under_hostile_traffic"] > 12
+
+
+def test_detects_an_unprotected_prometheus_endpoint(monkeypatch, harness):
+    from app import main as app_main
+
+    monkeypatch.setattr(app_main, "_metrics_access_denied", lambda *a, **k: None)
+    assert _obs(harness)["unprotected_monitoring_endpoint_checks"] > 0
+
+
+def test_detects_a_client_chosen_request_id_being_trusted(monkeypatch, harness):
+    from app import middleware
+
+    monkeypatch.setattr(middleware.uuid, "uuid4", lambda: type("U", (), {"hex": "attacker-chosen"})())
+    assert _obs(harness)["request_correlation_failures"] > 0

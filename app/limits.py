@@ -30,7 +30,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 from app.auth import Principal
 from app.config import Settings
@@ -38,6 +38,55 @@ from app.metrics import Metrics
 
 GLOBAL_IDENTITY = "*"
 _MINUTE, _HOUR = 60.0, 3600.0
+
+
+# --- Storage/backend interfaces (the seam for a future shared implementation) ---------------
+#
+# Application code (app/middleware.py, app/main.py, app/health.py) talks only to these
+# three small interfaces through the `Limits` container. Today each has exactly one,
+# process-local or single-host implementation (below). A future step can add a shared
+# one (for example Redis) behind the same methods without touching business logic.
+# NOTHING here is distributed today, and nothing in this file claims otherwise.
+
+
+class RateLimitBackend(Protocol):
+    """Per-identity request counting. Must be atomic per identity and raise RateLimited."""
+
+    def hit(self, kind: str, identity: str) -> None: ...
+
+    def tracked(self) -> int: ...
+
+
+class BudgetBackend(Protocol):
+    """Durable daily budgets and the operational audit. `reserve` must be atomic."""
+
+    limits: "BudgetLimits"
+    salt: str
+
+    def reserve(self, identity: str, anonymous: bool, tokens: int) -> None: ...
+
+    def usage(self, identity: str) -> dict[str, Any]: ...
+
+    def global_usage(self) -> dict[str, Any]: ...
+
+    def check(self) -> bool: ...
+
+    def audit_event(self, event: str, identity: str | None, route: str | None, detail: str | None = None) -> None: ...
+
+    def ops_events(self, limit: int = 200) -> list[dict[str, Any]]: ...
+
+    def prune(self, retention_days: int) -> int: ...
+
+
+class ConcurrencyBackend(Protocol):
+    """Bounded, non-blocking admission for model calls."""
+
+    @property
+    def in_flight(self) -> int: ...
+
+    def acquire(self) -> None: ...
+
+    def release(self) -> None: ...
 
 
 class RateLimited(Exception):
@@ -423,9 +472,9 @@ class Limits:
     settings: Settings
     metrics: Metrics
     hasher: Hasher
-    gate: LLMGate
-    rate: RateLimiter | None  # None when RATE_LIMIT_ENABLED=false
-    budget: UsageBudget | None  # None when disabled OR when the database failed to open
+    gate: ConcurrencyBackend
+    rate: RateLimitBackend | None  # None when RATE_LIMIT_ENABLED=false
+    budget: BudgetBackend | None  # None when disabled OR when the database failed to open
     budget_enabled: bool
     budget_failed: bool = False
 
