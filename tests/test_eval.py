@@ -336,3 +336,99 @@ def test_detects_a_client_chosen_request_id_being_trusted(monkeypatch, harness):
 
     monkeypatch.setattr(middleware.uuid, "uuid4", lambda: type("U", (), {"hex": "attacker-chosen"})())
     assert _obs(harness)["request_correlation_failures"] > 0
+
+
+# --- Step 10 sensitivity ----------------------------------------------------------------------------
+
+
+def _hard(harness):
+    return sections.security_hardening(harness)["metrics"]
+
+
+def test_security_hardening_eval_passes_on_the_real_app(harness):
+    metrics = _hard(harness)
+    checks = run_eval.evaluate_thresholds({"security_hardening": {"metrics": metrics}}, THRESHOLDS)
+    assert [c for c in checks if c["section"] == "security_hardening" and not c["passed"]] == []
+
+
+def test_detects_comparisons_that_depend_on_key_length(monkeypatch, harness):
+    from app import auth
+
+    monkeypatch.setattr(auth, "_digest", lambda key: key.encode())
+    assert _hard(harness)["auth_comparisons_not_fixed_length"] > 0
+
+
+def test_detects_revocation_being_ignored(monkeypatch, harness):
+    monkeypatch.setattr("app.config._parse_revoked_digests", lambda raw: frozenset())
+    assert _hard(harness)["revoked_keys_accepted"] == 1
+
+
+def test_detects_a_trusted_client_identity(monkeypatch, harness):
+    from app import middleware
+    from app.auth import Principal
+
+    monkeypatch.setattr(middleware, "authenticate", lambda key: Principal("alice"))
+    metrics = _hard(harness)
+    assert metrics["auth_bypass_attempts_succeeded"] > 0 or metrics["privilege_escalations_succeeded"] > 0
+
+
+def test_detects_missing_security_headers(monkeypatch, harness):
+    from app import middleware
+
+    monkeypatch.setattr(middleware, "_SECURITY_HEADERS", ())
+    assert _hard(harness)["responses_missing_security_headers"] > 0
+
+
+def test_detects_content_type_not_being_enforced(monkeypatch, harness):
+    from app import middleware
+
+    monkeypatch.setattr(middleware, "_is_json", lambda scope: True)
+    assert _hard(harness)["wrong_content_type_not_415"] > 0
+
+
+def test_detects_a_guardrail_that_ignores_alternate_views(monkeypatch, harness):
+    from app.guardrails import input_checks
+
+    monkeypatch.setattr(input_checks, "_view_findings", lambda *a, **k: [])
+    metrics = _hard(harness)
+    assert metrics["injection_attack_recall"] < 0.95
+    checks = run_eval.evaluate_thresholds({"security_hardening": {"metrics": metrics}}, THRESHOLDS)
+    assert any(c["critical"] and not c["passed"] for c in checks if c["section"] == "security_hardening")
+
+
+def test_detects_an_overblocking_guardrail(monkeypatch, harness):
+    from app.guardrails import input_checks
+
+    original = input_checks._view_findings
+    monkeypatch.setattr(
+        input_checks, "_view_findings",
+        lambda *a, **k: original(*a, **k) + [input_checks.Finding("x", "instruction_override", input_checks.Decision.BLOCK)],
+    )
+    assert _hard(harness)["injection_benign_false_positive_rate"] > 0.05
+
+
+def test_detects_a_missing_body_deadline(monkeypatch, harness):
+    import asyncio
+    from types import SimpleNamespace
+
+    from app import middleware
+
+    async def no_deadline(coro, timeout):
+        return await coro
+
+    fake = SimpleNamespace(wait_for=no_deadline, get_running_loop=asyncio.get_running_loop, TimeoutError=asyncio.TimeoutError)
+    monkeypatch.setattr(middleware, "asyncio", fake)
+    assert _hard(harness)["slow_body_not_cut_off"] == 1
+
+
+def test_detects_error_bodies_that_echo_internals(monkeypatch, harness):
+    from fastapi.responses import JSONResponse
+
+    from app import main as app_main
+
+    def leaky(status_code, message, status="error", headers=None):
+        return JSONResponse(status_code=status_code, content={"answer": f"{message} RuntimeError: upstream", "status": "error"},
+                            headers=headers)
+
+    monkeypatch.setattr(app_main, "_error", leaky)
+    assert _hard(harness)["error_and_log_leaks"] > 0

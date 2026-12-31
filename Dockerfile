@@ -48,4 +48,5 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
 # No --reload. Access logs are off (they contain client IPs); the app writes its own
 # privacy-safe request log. Uvicorn waits up to 25 s for in-flight requests on SIGTERM.
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1", \
-     "--no-access-log", "--timeout-graceful-shutdown", "25"]
+     "--no-access-log", "--timeout-graceful-shutdown", "25", \
+     "--no-server-header", "--timeout-keep-alive", "5"]

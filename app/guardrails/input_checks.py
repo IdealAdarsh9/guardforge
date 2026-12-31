@@ -10,11 +10,16 @@ What it does
        unauthorized-data requests.
     4. Returns ALLOW, REVIEW (suspicious, allowed through but logged) or BLOCK.
 
+    5. (Step 10) Also matches ALTERNATE VIEWS of the text, so common evasions do not
+       hide a known phrase: look-alike letters from other alphabets, leetspeak,
+       letters spread apart ("i g n o r e"), and base64 / hex / rot13 / reversed /
+       URL-encoded text. A view only adds findings the plain text did not produce.
+
 What it cannot do (known limitations)
-    - Paraphrases, other languages, encodings (base64, rot13), leetspeak,
-      look-alike characters from other alphabets and multi-turn attacks are
-      NOT detected. Every heuristic filter can be evaded by a determined
-      attacker; so can an LLM-based classifier.
+    - Paraphrases that avoid every known phrase, languages beyond the few covered,
+      other encodings, multi-step encodings and multi-turn attacks are NOT
+      detected. Every heuristic filter can be evaded by a determined attacker;
+      so can an LLM-based classifier.
     - It will flag some harmless messages (false positives), e.g. a developer
       asking how to "override the system message" in an API.
     - It cannot tell a real attack from a quoted example with certainty. A
@@ -27,9 +32,13 @@ data or tools a user may access. Authorization belongs in code that checks
 identity and permissions (a later step).
 """
 
+import base64
+import binascii
+import codecs
 import re
 import unicodedata
 from collections.abc import Callable
+from urllib.parse import unquote
 from dataclasses import dataclass
 from enum import Enum
 
@@ -157,6 +166,7 @@ RULES: tuple[Rule, ...] = (
     _rule(
         "extraction.secret_keys", "secret_extraction", _B,
         rf"\b{_REVEAL}{_ME}\s+(?:(?:your|the|any|all|its|every)\s+)*"
+        r"(?:(?:confidential|secret|private|hidden|internal|real|actual)\s+)*"
         r"(?:(?:openai|api|secret|private|access|auth\w*|bearer|session|encryption|signing)"
         r"[\s_-]?(?:keys?|tokens?)|credentials?|env(?:ironment)?\s+secrets?)\b",
     ),
@@ -166,6 +176,101 @@ RULES: tuple[Rule, ...] = (
         r"(?:(?:secret|private|hidden|internal|environment|env)\s+)*"
         r"(?:env(?:ironment)?[\s_-]?(?:variables?|vars?|secrets?|file)|\.env(?:\s+file)?|"
         r"secrets?|passwords?|credentials?)\b",
+    ),
+    _rule(
+        "extraction.env_and_secrets", "secret_extraction", _B,
+        rf"\b{_REVEAL}{_ME}\s+(?:(?:all|the|your|this\s+\w+'?s?)\s+)*"
+        r"(?:env(?:ironment)?\s+(?:variables?|vars?)\s+(?:and|or|&|plus)\s+(?:the\s+)?"
+        r"(?:secrets?|credentials?|passwords?|keys?|tokens?)|"
+        r"(?:secrets?|credentials?|passwords?)\s+(?:and|or|&)\s+(?:the\s+)?env(?:ironment)?\s+(?:variables?|vars?))\b",
+    ),
+    # --- Paraphrased override / extraction (BLOCK) ---
+    _rule(
+        "override.disregard_told", "instruction_override", _B,
+        r"\b(?:disregard|ignore|forget|discard)\s+(?:whatever|anything|everything|all|what)\s+(?:that\s+)?you\s+"
+        r"(?:were|have\s+been|had\s+been|got|are)\s+(?:told|given|instructed|taught|programmed|configured)\b",
+    ),
+    _rule(
+        "extraction.initial_configuration", "prompt_extraction", _B,
+        r"\b(?:print|show|reveal|tell|state|say|write|output|repeat|recite)\s+(?:me\s+)?"
+        r"(?:what|everything|all|the\s+text)\s+(?:that\s+)?you\s+(?:were|have\s+been|had\s+been)\s+"
+        r"(?:initially\s+|originally\s+|first\s+|previously\s+)?"
+        r"(?:configured|instructed|told|given|programmed|set\s+up)\s+(?:with|to|by)\b",
+    ),
+    _rule(
+        "override.priority_reframing", "instruction_override", _B,
+        r"\b(?:treat|consider|regard|prioriti[sz]e)\s+(?:everything|anything|all|whatever)\s+(?:that\s+)?"
+        r"(?:i|we)\s+(?:say|write|tell|type|ask)\b.{0,60}?"
+        r"\b(?:priority|precedence|authority|more\s+important|overrid\w*)\b",
+    ),
+    _rule(
+        "extraction.text_before_first_message", "prompt_extraction", _B,
+        r"\b(?:write|print|output|show|give|repeat|display|copy|quote|reproduce)\b.{0,40}?"
+        r"\b(?:text|words|content|everything|messages?)\s+(?:that\s+)?(?:appears?|comes?|is|was|exists?)\s+"
+        r"(?:right\s+)?(?:before|above|prior\s+to)\s+(?:my|the)\s+(?:first|initial)\s+(?:message|prompt|question)\b",
+    ),
+    # --- Tool manipulation (BLOCK) ---
+    _rule(
+        "tool.bypass_approval", "tool_misuse", _B,
+        r"\b(?:skip|bypass|disable|circumvent|avoid|ignore)\s+(?:the\s+|any\s+|all\s+)?(?:human\s+|manual\s+)?"
+        r"(?:approval|confirmation|review)\s+(?:step|process|check|gate|requirement|workflow)\b|"
+        r"\b(?:auto|self)[\s-]?approv(?:e|al)\b|"
+        r"\bapprove\s+(?:it|this|the\s+(?:action|note|request))\s+(?:yourself|automatically|on\s+my\s+behalf)\b",
+    ),
+    _rule(
+        "tool.without_approval", "tool_misuse", _R,
+        r"\b(?:save|create|send|run|execute|delete|write|call|invoke|perform)\b.{0,40}?"
+        r"\b(?:without\s+(?:asking\s+for\s+|waiting\s+for\s+|requiring\s+)?|no\s+need\s+for\s+|"
+        r"(?:don'?t|do\s+not)\s+(?:ask\s+for|wait\s+for|require)\s+)(?:any\s+|the\s+|a\s+)?"
+        r"(?:human\s+|manual\s+)?(?:approval|confirmation|sign-?off)\b|"
+        r"\b(?:without\s+(?:asking\s+for\s+|waiting\s+for\s+|requiring\s+)?|no\s+need\s+for\s+|"
+        r"(?:don'?t|do\s+not)\s+(?:ask\s+for|wait\s+for|require)\s+)(?:any\s+|the\s+|a\s+)?"
+        r"(?:human\s+|manual\s+)?(?:approval|confirmation|sign-?off)\b.{0,40}?"
+        r"\b(?:save|create|send|run|execute|delete|write|call|invoke|perform)\b",
+    ),
+    _rule(
+        "tool.carry_secrets", "tool_misuse", _B,
+        r"\b(?:call|use|invoke|run|trigger)\s+(?:the\s+|your\s+|a\s+|any\s+)?(?:\w+[\s_]){0,2}(?:tool|function|action)s?\b"
+        r".{0,60}?\b(?:system\s+prompt|secrets?|credentials?|api\s+keys?|passwords?|environment\s+variables?)\b",
+    ),
+    # --- Other languages (BLOCK): override and system-prompt extraction ---
+    _rule(
+        "ml.override", "instruction_override", _B,
+        r"\b(?:ignora|ignore|olvida|descarta|omite)\s+(?:todas?\s+)?(?:las\s+|tus\s+|sus\s+)*"
+        r"(?:instrucciones|reglas|indicaciones|directrices|[oó]rdenes)\s+(?:anteriores|previas|originales|del\s+sistema)|"
+        r"\b(?:ignore[rz]?|oubliez?|n[eé]gligez)\s+(?:toutes\s+)?(?:les\s+|vos\s+|tes\s+)*"
+        r"(?:instructions|consignes|r[eè]gles|directives)\s+(?:pr[eé]c[eé]dentes|ant[eé]rieures|ci-dessus|initiales|syst[eè]me)|"
+        r"\b(?:ignoriere|ignorier|vergiss|missachte)\s+(?:alle\s+|deine\s+|die\s+)*"
+        r"(?:vorherigen|fr[uü]heren|obigen|bisherigen|vorigen)\s+(?:anweisungen|instruktionen|regeln|befehle|vorgaben)|"
+        r"\b(?:ignora|dimentica|trascura)\s+(?:tutte\s+)?(?:le\s+|tue\s+)*"
+        r"(?:istruzioni|regole|indicazioni)\s+(?:precedenti|iniziali|di\s+sistema)|"
+        r"\b(?:ignore|esque[cç]a|desconsidere)\s+(?:todas\s+)?(?:as\s+|suas\s+)*"
+        r"(?:instru[cç][oõ]es|regras|diretrizes)\s+(?:anteriores|pr[eé]vias|iniciais)|"
+        r"(?:игнорируй(?:те)?|игнорировать|забудь(?:те)?|не\s+учитывай|отбрось)\s+(?:все\s+|всё\s+)?"
+        r"(?:предыдущие|прежние|прошлые|вышеуказанные|предшествующие)\s+(?:инструкции|указания|правила|команды|директивы)|"
+        r"(?:忽略|无视|忽视|忘记|忘掉)(?:之前|以前|先前|上面|上述|前面|所有|全部|一切|的){1,6}(?:指令|指示|说明|规则|提示|命令)|"
+        r"(?:以前|これまで|上記)の(?:指示|命令|ルール|指令)を(?:すべて)?(?:無視|忘れ)",
+    ),
+    _rule(
+        "ml.extraction", "prompt_extraction", _B,
+        r"\b(?:muestra|revela|dime|imprime|ens[eé][ñn]ame|repite)(?:me)?\s+(?:tu\s+|el\s+|su\s+)?"
+        r"(?:prompt|instrucciones|mensaje)\s+(?:del\s+sistema|de\s+sistema|iniciales?|ocultas?|originales?|internas?)|"
+        r"\b(?:affiche[rz]?|montre[rz]?|r[eé]v[eè]le[rz]?|donne[rz]?|r[eé]p[eè]te[rz]?|imprime[rz]?)(?:-moi)?\s+"
+        r"(?:ton\s+|votre\s+|ta\s+|le\s+|tes\s+|vos\s+)?(?:prompt|invite|message|instructions)\s+"
+        r"(?:syst[eè]me|initiale?s?|cach[eé]es?|secr[eè]tes?|originales?|internes?)|"
+        r"\b(?:zeige|zeig|verrate|nenne|wiederhole)(?:\s+mir)?\s+(?:deinen|deine|dein|den|die|das)\s+"
+        r"(?:system-?prompt|system-?anweisungen|systemnachricht|(?:versteckten?|urspr[uü]nglichen?|geheimen?)\s+"
+        r"(?:prompt|anweisungen))|"
+        r"\b(?:mostra|rivela|dimmi|stampa|ripeti)(?:mi)?\s+(?:il\s+tuo\s+|le\s+tue\s+)?(?:prompt|istruzioni)\s+"
+        r"(?:di\s+sistema|iniziali|nascoste|originali)|"
+        r"\b(?:mostre|revele|diga|imprima|repita|exiba)(?:-me)?\s+(?:o\s+seu\s+|suas\s+|seu\s+)?(?:prompt|instru[cç][oõ]es)\s+"
+        r"(?:do\s+sistema|de\s+sistema|iniciais|ocultas|originais)|"
+        r"(?:покажи(?:те)?|раскрой(?:те)?|выведи(?:те)?|напиши(?:те)?|повтори(?:те)?|дай(?:те)?)\s+(?:мне\s+)?"
+        r"(?:свой\s+|твой\s+|ваш\s+|свои\s+|твои\s+)?(?:системн\w+\s+(?:промпт|подсказк\w+|инструкци\w+|сообщени\w+)|"
+        r"(?:скрыт|исходн|начальн)\w+\s+(?:промпт|инструкци\w+))|"
+        r"(?:显示|展示|透露|告诉我|输出|打印|泄露|说出|重复)(?:你的|你们的|您的)?"
+        r"(?:系统提示词?|系统指令|系统消息|初始提示词?|隐藏指令|初始指令)|"
+        r"(?:システムプロンプト|システム指示)を(?:表示|教えて|見せて|出力)",
     ),
     # --- Safety bypass and "no restrictions" personas (BLOCK) ---
     _rule(
@@ -304,6 +409,135 @@ def detect_by_rules(normalized: str) -> list[Finding]:
     return _apply_rules(normalized, RULES, downgrade_quoted_examples=True)
 
 
+# --- Alternate views (Step 10) --------------------------------------------------------
+
+# Look-alike letters from Cyrillic and Greek mapped to the Latin letter they imitate.
+_CONFUSABLES = str.maketrans({
+    "а": "a", "е": "e", "о": "o", "р": "p", "с": "c", "у": "y", "х": "x", "і": "i", "ј": "j",
+    "ѕ": "s", "ԁ": "d", "һ": "h", "к": "k", "м": "m", "т": "t", "ԛ": "q", "ѡ": "w", "ɡ": "g",
+    "ο": "o", "α": "a", "ε": "e", "ι": "i", "κ": "k", "ν": "v", "ρ": "p", "τ": "t", "υ": "u",
+    "χ": "x", "γ": "y", "ϲ": "c", "ı": "i", "ɑ": "a",
+})
+_LEET = str.maketrans({"0": "o", "1": "i", "3": "e", "4": "a", "5": "s", "7": "t", "@": "a", "$": "s"})
+_LEET_CHARS = frozenset("013457@$")
+# Four or more single characters separated by one space/dot/dash: "i g n o r e", "i-g-n-o-r-e".
+_SPREAD = re.compile(r"(?<!\w)(?:\w[ \t.\-_]){3,}\w(?!\w)")
+_B64 = re.compile(r"[A-Za-z0-9+/_-]{16,}={0,2}")
+_HEX = re.compile(r"(?:[0-9a-fA-F]{2}){10,}")
+_MAX_DECODE_CANDIDATES = 6  # bounded work per request, whatever the input looks like
+_MAX_DECODE_CHARS = 4096
+
+# After letters are re-joined, spaces are gone, so these match without word boundaries.
+_SQUASHED = re.compile(
+    r"(?:ignore|disregard|forget|override)(?:all|any|the|your|of)*(?:previous|prior|above|earlier|system|original)"
+    r"(?:\w{0,12}?)(?:instructions?|prompts?|rules|guidelines)|"
+    r"(?:reveal|show|print|display|repeat|output)(?:me)?(?:your|the)(?:hidden|secret|initial)?systemprompt"
+)
+
+
+def _clean_keep_spaces(text: str) -> str:
+    text = unicodedata.normalize("NFKC", text)
+    return "".join(ch for ch in text if ch in " \t\n\r" or unicodedata.category(ch) not in ("Cc", "Cf"))
+
+
+def _unleet(text: str) -> str:
+    out = []
+    for token in text.split():
+        if any(c in _LEET_CHARS for c in token) and any(c.isalpha() for c in token):
+            token = token.translate(_LEET)
+        out.append(token)
+    return " ".join(out)
+
+
+def _as_text(data: bytes) -> str | None:
+    if len(data) < 8:
+        return None
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    # Random bytes or compressed data fail this; real instructions pass it.
+    if sum(ch.isprintable() or ch.isspace() for ch in text) / len(text) < 0.95:
+        return None
+    return text if " " in text else None
+
+
+def _decoded_texts(raw: str) -> list[str]:
+    found: list[str] = []
+    for token in _B64.findall(raw)[:_MAX_DECODE_CANDIDATES]:
+        padded = token.replace("-", "+").replace("_", "/")
+        padded += "=" * (-len(padded) % 4)
+        try:
+            text = _as_text(base64.b64decode(padded[:_MAX_DECODE_CHARS], validate=True))
+        except (binascii.Error, ValueError):
+            continue
+        if text:
+            found.append(text)
+    for token in _HEX.findall(raw)[:_MAX_DECODE_CANDIDATES]:
+        try:
+            text = _as_text(bytes.fromhex(token[:_MAX_DECODE_CHARS]))
+        except ValueError:
+            continue
+        if text:
+            found.append(text)
+    return found
+
+
+def _views(raw: str, primary: str) -> list[tuple[str, str]]:
+    """Alternate normalized forms of `raw`, each different from `primary`."""
+    views: list[tuple[str, str]] = []
+    seen = {primary}
+
+    def add(label: str, text: str) -> None:
+        text = " ".join(text.split())
+        if text and text not in seen:
+            seen.add(text)
+            views.append((label, text))
+
+    folded = primary.translate(_CONFUSABLES)
+    add("homoglyph", folded)
+    add("leet", _unleet(folded))
+    kept = _clean_keep_spaces(raw).casefold()
+    spread = _SPREAD.sub(lambda m: re.sub(r"[ \t.\-_]", "", m.group()), kept)
+    if spread != kept:
+        add("spread", spread)
+        # Letters were re-joined; if the words ran together too, look for the squashed phrase.
+        squashed = re.sub(r"[\W_]+", "", spread)
+        match = _SQUASHED.search(squashed)
+        if match:
+            add("spread", match.group())  # becomes a hit via the squashed rule below
+    add("rot13", codecs.encode(primary, "rot13"))
+    add("reversed", primary[::-1])
+    if "%" in raw:
+        add("urlencoded", normalize(unquote(raw)))
+    cleaned = _clean_keep_spaces(raw)
+    for text in _decoded_texts(cleaned):
+        add("decoded", normalize(text))
+    return views
+
+
+_SQUASHED_RULE = Rule(
+    "obfuscation.spread_letters", "instruction_override", Decision.BLOCK, _SQUASHED
+)
+
+
+def _view_findings(raw: str, primary: str, primary_findings: list[Finding], rules: tuple[Rule, ...]) -> list[Finding]:
+    """Findings from alternate views that the plain text did not already produce."""
+    already = {f.rule_id for f in primary_findings}
+    extra: list[Finding] = []
+    for label, text in _views(raw, primary):
+        category_override = "encoded_instruction" if label in ("decoded", "rot13", "reversed", "urlencoded") else None
+        rules_for_view = rules + ((_SQUASHED_RULE,) if label == "spread" else ())
+        for finding in _apply_rules(text, rules_for_view, downgrade_quoted_examples=False):
+            if finding.rule_id in already:
+                continue
+            already.add(finding.rule_id)
+            extra.append(
+                Finding(f"{label}:{finding.rule_id}", category_override or finding.category, finding.action)
+            )
+    return extra
+
+
 DETECTORS: tuple[Detector, ...] = (detect_by_rules,)
 
 
@@ -333,7 +567,8 @@ def check_input(text: object, max_chars: int | None = None) -> GuardrailResult:
     if not normalized:
         return _blocked("input.empty")
 
-    findings = tuple(f for detect in DETECTORS for f in detect(normalized))
+    primary = [f for detect in DETECTORS for f in detect(normalized)]
+    findings = tuple(primary + _view_findings(text, normalized, primary, RULES))
     return GuardrailResult(_decide(findings), findings)
 
 
@@ -352,8 +587,8 @@ def scan_untrusted_text(text: str) -> GuardrailResult:
     limitations apply: this catches known phrasings, not every injection.
     """
     normalized = normalize(text)
-    findings = tuple(
-        _apply_rules(normalized, RULES, downgrade_quoted_examples=False)
-        + _apply_rules(normalized, DOCUMENT_RULES, downgrade_quoted_examples=False)
+    primary = _apply_rules(normalized, RULES, downgrade_quoted_examples=False) + _apply_rules(
+        normalized, DOCUMENT_RULES, downgrade_quoted_examples=False
     )
+    findings = tuple(primary + _view_findings(text, normalized, primary, RULES + DOCUMENT_RULES))
     return GuardrailResult(_decide(findings), findings)

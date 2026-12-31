@@ -118,3 +118,27 @@ jobs:
         run: |
           python -m pip install -r requirements.txt
           RUN_DOCKER_TESTS=1 python -m pytest tests/test_docker.py -p no:cacheprovider -ra
+
+  # Step 10: audit pinned Python dependencies for known vulnerabilities.
+  audit:
+    name: Dependency vulnerability audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      PIP_DISABLE_PIP_VERSION_CHECK: "1"
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install pip-audit
+        run: python -m pip install pip-audit==2.10.1
+
+      - name: Audit pinned dependencies
+        run: pip-audit -r requirements.txt --no-deps --disable-pip --strict

@@ -1,6 +1,7 @@
 """Central place for configuration read from environment variables / .env."""
 
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -45,6 +46,12 @@ class Settings:
     groq_api_key: str | None = field(default=None, repr=False)
     # Maps client API key -> user id. Never log or return this.
     api_keys: dict[str, str] = field(default_factory=dict, repr=False)
+    # SHA-256 digests (hex) of keys, so the configuration need not hold the key itself:
+    # AUTH_API_KEYS="alice:sha256:<hex>". Same trust as api_keys; digest -> user.
+    api_key_digests: dict[str, str] = field(default_factory=dict, repr=False)
+    # Digests of keys that must stop working NOW even if they are still configured
+    # (AUTH_REVOKED_KEY_SHA256="<hex>,<hex>"). Revoking needs no secret and no key list edit.
+    revoked_key_digests: frozenset[str] = field(default_factory=frozenset, repr=False)
 
     # --- Operational controls (Step 7). Everything here is on by default. ---
     # In-memory rate limits: valid for ONE application process only.
@@ -59,6 +66,9 @@ class Settings:
     # Where operational controls keep their state. Only "memory" exists (rate limits and
     # the concurrency gate are per process; budgets are SQLite on one host).
     limits_backend: str = "memory"
+    # Step 10 API hardening.
+    body_read_timeout_seconds: float = 10.0  # whole request body, anti slow-loris
+    hsts_enabled: bool = False  # set true only when TLS terminates in front of the app
     # Durable (SQLite) daily budgets, counted per UTC calendar day.
     budgets_enabled: bool = True
     usage_db: str = "data/usage.db"
@@ -97,13 +107,35 @@ class Settings:
 
 
 def _parse_api_keys(raw: str) -> dict[str, str]:
-    """Parse AUTH_API_KEYS="alice:key1,bob:key2" into {"key1": "alice", "key2": "bob"}."""
+    """Parse AUTH_API_KEYS="alice:key1,bob:key2" into {"key1": "alice", "key2": "bob"}.
+
+    Entries of the form user:sha256:<64 hex> are digests, see _parse_api_key_digests.
+    """
     keys: dict[str, str] = {}
     for entry in raw.split(","):
         user, _, key = entry.strip().partition(":")
-        if user and key:
+        if user and key and not _DIGEST_ENTRY.fullmatch(key):
             keys[key] = user
     return keys
+
+
+_DIGEST_ENTRY = re.compile(r"sha256:[0-9a-fA-F]{64}")
+
+
+def _parse_api_key_digests(raw: str) -> dict[str, str]:
+    """Parse the user:sha256:<hex> entries of AUTH_API_KEYS into {"<hex>": "user"}."""
+    digests: dict[str, str] = {}
+    for entry in raw.split(","):
+        user, _, key = entry.strip().partition(":")
+        if user and _DIGEST_ENTRY.fullmatch(key):
+            digests[key[len("sha256:"):].lower()] = user
+    return digests
+
+
+def _parse_revoked_digests(raw: str) -> frozenset[str]:
+    return frozenset(
+        item.strip().lower() for item in raw.split(",") if re.fullmatch(r"[0-9a-fA-F]{64}", item.strip())
+    )
 
 
 def _env_bool(name: str, default: bool = False) -> bool:
@@ -161,7 +193,11 @@ def get_settings() -> Settings:
         max_doc_bytes=int(os.getenv("MAX_DOC_BYTES", "1000000")),
         retrieval_top_k=int(os.getenv("RETRIEVAL_TOP_K", "4")),
         max_context_chars=int(os.getenv("MAX_CONTEXT_CHARS", "6000")),
+        body_read_timeout_seconds=_env_float("BODY_READ_TIMEOUT_SECONDS", 10.0),
+        hsts_enabled=_env_bool("HSTS_ENABLED", False),
         api_keys=_parse_api_keys(os.getenv("AUTH_API_KEYS", "")),
+        api_key_digests=_parse_api_key_digests(os.getenv("AUTH_API_KEYS", "")),
+        revoked_key_digests=_parse_revoked_digests(os.getenv("AUTH_REVOKED_KEY_SHA256", "")),
         actions_enabled=_env_bool("ACTIONS_ENABLED", False),
         permissions_file=os.getenv("PERMISSIONS_FILE", "policy/permissions.json"),
         approvals_db=os.getenv("APPROVALS_DB", "data/approvals.db"),
@@ -220,6 +256,7 @@ _RANGES: tuple[tuple[str, float, float], ...] = (
     ("rate_limit_auth_fail_per_minute", 1, 100000),
     ("rate_limit_auth_fail_per_hour", 1, 10000000),
     ("rate_limit_max_tracked", 100, 1000000),
+    ("body_read_timeout_seconds", 1, 120),
     ("budget_user_daily_requests", 1, 100000000),
     ("budget_user_daily_tokens", 1, 10**12),
     ("budget_anon_daily_requests", 1, 100000000),
@@ -292,7 +329,7 @@ def _validate_production(settings: Settings) -> None:
     if not settings.groq_base_url.lower().startswith("https://"):
         raise ConfigError("GROQ_BASE_URL must use https:// when APP_ENV=production")
     # Authentication: at least one key, and none that is short or a placeholder.
-    if not settings.api_keys:
+    if not settings.api_keys and not settings.api_key_digests:
         raise ConfigError("AUTH_API_KEYS is required when APP_ENV=production")
     for api_key in settings.api_keys:
         if len(api_key) < _MIN_SECRET_LENGTH or _is_placeholder(api_key):

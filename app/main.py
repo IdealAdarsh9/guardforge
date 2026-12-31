@@ -9,6 +9,7 @@ from typing import Annotated
 from fastapi import Depends, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.actions.registry import tool_schema
 from app.actions.routes import router as approvals_router
@@ -37,11 +38,15 @@ from app.logging_config import configure_logging, register_secrets
 from app.telemetry import Telemetry
 from app.llm_service import LLMError, close_client, generate_answer, generate_answer_with_actions
 from app.middleware import (
+    BODY_TIMEOUT_MESSAGE,
     BODY_TOO_LARGE_MESSAGE,
+    UNSUPPORTED_MEDIA_MESSAGE,
     BodyLimitMiddleware,
+    BodyReadTimeout,
     BodyTooLarge,
     ObservabilityMiddleware,
     RateLimitMiddleware,
+    SecurityHeadersMiddleware,
     caller_of,
     error_body,
 )
@@ -146,12 +151,23 @@ async def lifespan(app: FastAPI):
         logger.info("Shut down cleanly")
 
 
-app = FastAPI(title="Guardrail Agent", lifespan=lifespan)
+def _docs_kwargs() -> dict[str, None]:
+    """The interactive docs and the OpenAPI schema describe every route to an attacker.
+    They are for development: in production they are not served at all."""
+    if get_settings().app_env == "production":
+        return {"docs_url": None, "redoc_url": None, "openapi_url": None}
+    return {}
+
+
+app = FastAPI(title="Guardrail Agent", lifespan=lifespan, **_docs_kwargs())
 app.include_router(approvals_router)
-# add_middleware puts the last one added outermost: Observability -> RateLimit -> BodyLimit.
+# add_middleware puts the last one added outermost:
+# SecurityHeaders -> Observability -> RateLimit -> BodyLimit.
 app.add_middleware(BodyLimitMiddleware)
 app.add_middleware(RateLimitMiddleware)
 app.add_middleware(ObservabilityMiddleware)
+# Outermost of all, so even rejected and failed requests carry the security headers.
+app.add_middleware(SecurityHeadersMiddleware)
 
 
 def get_rag(request: Request) -> RagPipeline:
@@ -184,6 +200,36 @@ def ready(http_request: Request):
 async def handle_body_too_large(request: Request, _exc: BodyTooLarge):
     request.state.outcome = "body_too_large"
     return JSONResponse(status_code=413, content=error_body(request.url.path, BODY_TOO_LARGE_MESSAGE))
+
+
+@app.exception_handler(BodyReadTimeout)
+async def handle_body_timeout(request: Request, _exc: BodyReadTimeout):
+    request.state.outcome = "body_timeout"
+    return JSONResponse(
+        status_code=408,
+        content=error_body(request.url.path, BODY_TIMEOUT_MESSAGE),
+        headers={"Connection": "close"},
+    )
+
+
+_HTTP_MESSAGES = {
+    404: "Not found.",
+    405: "Method not allowed.",
+    408: "The request timed out.",
+    413: BODY_TOO_LARGE_MESSAGE,
+    415: UNSUPPORTED_MEDIA_MESSAGE,
+}
+
+
+@app.exception_handler(StarletteHTTPException)
+async def handle_http_exception(request: Request, exc: StarletteHTTPException):
+    # Framework errors (404, 405, ...) otherwise use FastAPI's {"detail": ...} shape. Every
+    # error from this API has the same shape and never echoes anything the client sent.
+    message = _HTTP_MESSAGES.get(exc.status_code) or (
+        "The service is temporarily unavailable." if exc.status_code >= 500 else "The request could not be processed."
+    )
+    headers = {k: v for k, v in (exc.headers or {}).items() if k.lower() in ("allow", "retry-after")}
+    return JSONResponse(status_code=exc.status_code, content=error_body(request.url.path, message), headers=headers)
 
 
 @app.exception_handler(sqlite3.Error)

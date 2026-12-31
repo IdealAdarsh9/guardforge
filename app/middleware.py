@@ -12,6 +12,7 @@ Order, outermost first:  Observability -> RateLimit -> BodyLimit -> application.
 * BodyLimit refuses oversized bodies (413) before any JSON parsing.
 """
 
+import asyncio
 import json
 import logging
 import time
@@ -69,6 +70,31 @@ class BodyTooLarge(HTTPException):
 BODY_TOO_LARGE_MESSAGE = "The request body is too large."
 
 
+class BodyReadTimeout(HTTPException):
+    def __init__(self) -> None:
+        super().__init__(status_code=408, detail="Request body timed out")
+
+
+BODY_TIMEOUT_MESSAGE = "The request body was not received in time."
+UNSUPPORTED_MEDIA_MESSAGE = "Content-Type must be application/json."
+
+# Methods whose body we parse as JSON. A body on another content type is refused (415)
+# rather than guessed at, so a form/text post from a web page cannot reach the handlers.
+_BODY_METHODS = frozenset({"POST", "PUT", "PATCH"})
+
+
+def _has_body(scope: Scope) -> bool:
+    length = _header(scope, b"content-length")
+    if length is not None:
+        return length.strip() not in ("", "0")
+    return _header(scope, b"transfer-encoding") is not None
+
+
+def _is_json(scope: Scope) -> bool:
+    content_type = _header(scope, b"content-type") or ""
+    return content_type.split(";", 1)[0].strip().lower() == "application/json"
+
+
 class BodyLimitMiddleware:
     def __init__(self, app: ASGIApp):
         self.app = app
@@ -87,15 +113,33 @@ class BodyLimitMiddleware:
                 _state(scope)["outcome"] = "body_too_large"
                 return await _respond(scope, receive, send, 413, BODY_TOO_LARGE_MESSAGE)
 
+        if scope.get("method") in _BODY_METHODS and _has_body(scope) and not _is_json(scope):
+            _state(scope)["outcome"] = "unsupported_media_type"
+            return await _respond(scope, receive, send, 415, UNSUPPORTED_MEDIA_MESSAGE)
+
         received = 0
+        # ONE deadline for the whole body, not one per chunk: otherwise a client that sends
+        # a byte every few seconds holds the connection (and a worker slot) for hours.
+        deadline: float | None = None
+        body_done = False
+        timeout = get_settings().body_read_timeout_seconds
 
         async def limited_receive() -> Message:
-            nonlocal received
-            message = await receive()
+            nonlocal received, deadline, body_done
+            if body_done:
+                return await receive()  # waiting for a disconnect is not body reading
+            loop = asyncio.get_running_loop()
+            if deadline is None:
+                deadline = loop.time() + timeout
+            try:
+                message = await asyncio.wait_for(receive(), max(0.0, deadline - loop.time()))
+            except asyncio.TimeoutError:
+                raise BodyReadTimeout from None
             if message["type"] == "http.request":
                 received += len(message.get("body", b""))
                 if received > limit:  # chunked bodies, or a lying Content-Length
                     raise BodyTooLarge
+                body_done = not message.get("more_body", False)
             return message
 
         await self.app(scope, limited_receive, send)
@@ -326,3 +370,49 @@ class ObservabilityMiddleware:
                     tele.obs_error("logging")
             except Exception:
                 pass
+
+
+# --- Security headers -----------------------------------------------------------------
+
+# This is a JSON API, not a web page: nothing it returns should be rendered, framed,
+# cached or sniffed. Added outside every other middleware so that even 413/429/5xx
+# responses carry them.
+_SECURITY_HEADERS: tuple[tuple[bytes, bytes], ...] = (
+    (b"x-content-type-options", b"nosniff"),
+    (b"cache-control", b"no-store"),
+    (b"x-frame-options", b"DENY"),
+    (b"referrer-policy", b"no-referrer"),
+    (b"cross-origin-resource-policy", b"same-origin"),
+    (b"permissions-policy", b"camera=(), microphone=(), geolocation=()"),
+)
+_CSP = (b"content-security-policy", b"default-src 'none'; frame-ancestors 'none'")
+_HSTS = (b"strict-transport-security", b"max-age=31536000; includeSubDomains")
+_DOC_PATHS = frozenset({"/docs", "/redoc", "/docs/oauth2-redirect"})
+
+
+class SecurityHeadersMiddleware:
+    def __init__(self, app: ASGIApp):
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        settings = get_settings()
+        extra = list(_SECURITY_HEADERS)
+        # The interactive docs (development only) need to load scripts, so no CSP there.
+        if scope.get("path") not in _DOC_PATHS:
+            extra.append(_CSP)
+        # HSTS only when the operator says TLS terminates in front of us: sent over plain
+        # HTTP it is ignored by browsers, and on a mistaken host it can lock people out.
+        if settings.hsts_enabled:
+            extra.append(_HSTS)
+
+        async def send_with_headers(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                names = {name for name, _ in extra}
+                headers = [(k, v) for k, v in message.get("headers", []) if k.lower() not in names]
+                headers.extend(extra)
+                message = {**message, "headers": headers}
+            await send(message)
+
+        await self.app(scope, receive, send_with_headers)

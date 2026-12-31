@@ -12,6 +12,7 @@ with your identity provider (OAuth/OIDC, sessions); the rest of the app only
 depends on `Principal`.
 """
 
+import hashlib
 import hmac
 from dataclasses import dataclass
 
@@ -34,16 +35,37 @@ class AuthError(Exception):
     """An API key was supplied but is not recognized."""
 
 
+# Longest key we will even hash. Real keys are short; this only stops a megabyte-long
+# header from being hashed once per request and cannot reject a legitimate key.
+MAX_KEY_CHARS = 256
+
+
+def _digest(key: str) -> bytes:
+    return hashlib.sha256(key.encode("utf-8", "surrogatepass")).digest()
+
+
 def authenticate(api_key: str | None) -> Principal:
     if api_key is None:
         return ANONYMOUS
+    if not api_key or len(api_key) > MAX_KEY_CHARS or not api_key.isprintable():
+        raise AuthError("unrecognized API key")
+    settings = get_settings()
+    presented = _digest(api_key)
+    # Every comparison is between two 32-byte digests, so the time taken depends on
+    # neither the length of the guess nor on how many leading characters were right.
+    # We never stop early, so timing does not reveal which entry (if any) matched.
     matched: str | None = None
-    # Compare against every configured key without stopping early, using a
-    # constant-time comparison, so response timing does not reveal which
-    # characters of a guess were right.
-    for known_key, user_id in get_settings().api_keys.items():
-        if hmac.compare_digest(known_key.encode(), api_key.encode()):
+    for known_key, user_id in settings.api_keys.items():
+        if hmac.compare_digest(_digest(known_key), presented):
             matched = user_id
-    if matched is None:
+    for known_hex, user_id in settings.api_key_digests.items():
+        if hmac.compare_digest(bytes.fromhex(known_hex), presented):
+            matched = user_id
+    # Revocation wins over everything and answers exactly like an unknown key.
+    revoked = False
+    for revoked_hex in settings.revoked_key_digests:
+        if hmac.compare_digest(bytes.fromhex(revoked_hex), presented):
+            revoked = True
+    if matched is None or revoked:
         raise AuthError("unrecognized API key")
     return Principal(user_id=matched)

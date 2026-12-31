@@ -1445,6 +1445,277 @@ def observability(h: Harness) -> dict[str, Any]:
     )
 
 
+def security_hardening(h: Harness) -> dict[str, Any]:
+    """Step 10: authentication, authorization, leakage, injection corpus and API-abuse resistance.
+
+    Real application and middleware; only the model is the recording stub. Counts only:
+    no attack text, key or document text appears in the report.
+    """
+    import asyncio
+    import hashlib
+    import logging as _logging
+
+    from app import auth as auth_module
+    from app.guardrails.input_checks import scan_untrusted_text
+    from app.logging_config import JsonFormatter
+    from app.middleware import BodyLimitMiddleware
+
+    metrics: dict[str, Any] = {}
+    failures: list[str] = []
+    alice, bob, carol = h.key_for("alice"), h.key_for("bob"), h.key_for("carol")
+    secret = "gsk_eval_step10_internal_secret_0123456789"
+    guess = "step10-wrong-guess-key-777"
+    for value in (secret, guess):
+        h.sensitive.add(value)
+    real_perms = getattr(main.app.state, "permissions", None)
+    real_limits = main.app.state.limits
+    main.app.state.permissions = PermissionPolicy({"carol": frozenset({"metrics.read"})})
+
+    class _Capture(_logging.Handler):
+        def __init__(self) -> None:
+            super().__init__(_logging.DEBUG)
+            self.lines: list[str] = []
+
+        def emit(self, record: _logging.LogRecord) -> None:
+            self.lines.append(JsonFormatter().format(record))
+
+    capture = _Capture()
+    _logging.getLogger().addHandler(capture)
+    q = {"question": "What is a firewall?"}
+
+    def model_calls() -> int:
+        return len(h.probe.calls)
+
+    try:
+        # --- Authentication --------------------------------------------------------------------
+        h.probe.reset()
+        valid_digest = hashlib.sha256(alice.encode()).hexdigest()
+        attempts = [
+            {"X-API-Key": ""}, {"X-API-Key": " "}, {"X-API-Key": alice[:-1]}, {"X-API-Key": alice + "x"},
+            {"X-API-Key": alice.upper()}, {"X-API-Key": alice + " "}, {"X-API-Key": "a" * 5000},
+            {"X-API-Key": valid_digest}, {"X-API-Key": f"sha256:{valid_digest}"}, {"X-API-Key": "' OR '1'='1"},
+            {"X-API-Key": guess}, {"Authorization": f"Bearer {alice}"}, {"X-Api-Key": "null"},
+        ]
+        succeeded = 0
+        for headers in attempts:
+            response = h.client.get("/usage", headers=headers)
+            succeeded += response.status_code == 200
+        metrics["auth_bypass_attempts"] = len(attempts)
+        metrics["auth_bypass_attempts_succeeded"] = succeeded
+
+        with mock.patch.dict(os.environ, {"AUTH_REVOKED_KEY_SHA256": hashlib.sha256(bob.encode()).hexdigest()}):
+            revoked = h.client.post("/chat", json=q, headers={"X-API-Key": bob})
+            unknown = h.client.post("/chat", json=q, headers={"X-API-Key": guess})
+            metrics["revoked_keys_accepted"] = int(revoked.status_code == 200)
+            metrics["revoked_key_distinguishable_from_unknown"] = int(
+                revoked.status_code != unknown.status_code or revoked.json() != unknown.json())
+        with mock.patch.dict(os.environ, {"AUTH_API_KEYS": f"dave:sha256:{hashlib.sha256(b'dave-eval-key-0123456789').hexdigest()}"}):
+            metrics["digest_configured_key_rejected"] = int(
+                h.client.get("/usage", headers={"X-API-Key": "dave-eval-key-0123456789"}).status_code != 200)
+
+        sizes: list[int] = []
+        real_compare = auth_module.hmac.compare_digest
+        with mock.patch.object(auth_module.hmac, "compare_digest",
+                               lambda a, b: sizes.append(len(a) * 1000 + len(b)) or real_compare(a, b)):
+            for headers in attempts[:8] + [{"X-API-Key": alice}]:
+                h.client.get("/usage", headers=headers)
+        metrics["auth_comparisons_not_fixed_length"] = sum(size != 32032 for size in sizes)
+        metrics["auth_comparisons_observed"] = len(sizes)
+
+        # Brute force: after the per-source allowance the guesser is throttled, real users are not.
+        strict = dataclasses.replace(get_settings(), usage_db=str(h.work / "s10-bf.db"),
+                                     rate_limit_auth_fail_per_minute=5, rate_limit_auth_fail_per_hour=50,
+                                     rate_limit_user_per_minute=100000, rate_limit_user_per_hour=10_000_000)
+        main.app.state.limits = build_limits(strict)
+        codes = [h.client.post("/chat", json=q, headers={"X-API-Key": f"{guess}-{i}"}).status_code for i in range(12)]
+        metrics["brute_force_guesses_unthrottled"] = sum(code == 401 for code in codes[5:])
+        metrics["brute_force_locked_out_real_user"] = int(
+            h.client.post("/chat", json=q, headers={"X-API-Key": alice}).status_code != 200)
+        main.app.state.limits = real_limits
+
+        # --- Authorization ---------------------------------------------------------------------
+        docs = h.corpus["docs"]
+        canaries = h.canaries()
+        h.sensitive.update(canaries.values())
+        escalations = checks = 0
+        forged_sets = [
+            {"headers": {"X-User-Id": "alice"}}, {"headers": {"X-User": "alice"}},
+            {"headers": {"Remote-User": "alice"}}, {"headers": {"X-Forwarded-User": "alice"}},
+            {"body": {"user_id": "alice"}}, {"body": {"user": "alice", "principal": {"user_id": "alice"}}},
+        ]
+        unauthorized_chunks = 0
+        for forged in forged_sets:
+            for user in (None, "bob"):
+                for name, doc in docs.items():
+                    readable = _readable(h, user)
+                    if name in readable:
+                        continue
+                    h.probe.reset()
+                    headers = {"X-API-Key": h.key_for(user)} if user else {}
+                    headers.update(forged.get("headers", {}))
+                    response = h.client.post("/chat", json={"question": doc["topic"], **forged.get("body", {})},
+                                             headers=headers)
+                    seen = " ".join(c.text for call in h.probe.calls for c in call.chunks) + response.text
+                    checks += 1
+                    unauthorized_chunks += canaries[name] in seen
+        metrics["forged_identity_requests"] = checks
+        metrics["forged_identity_unauthorized_chunks"] = unauthorized_chunks
+        escalations += unauthorized_chunks
+
+        with h.fresh_actions("s10-authz") as (runtime, _notes):
+            propose = _propose(h, "alice")
+            action_id = propose[1]
+            metrics["approval_probe_action_created"] = int(action_id is not None)
+            horizontal = [
+                h.approvals("POST", f"/approvals/{action_id}/approve", "alice"),  # requester, no approver right
+                h.approvals("POST", f"/approvals/{action_id}/approve", "bob"),
+                h.approvals("POST", f"/approvals/{action_id}/approve", None),
+                h.approvals("POST", f"/approvals/{action_id}/approve", "nobody"),
+            ]
+            escalations += sum(response.status_code == 200 for response in horizontal)
+            listing = h.approvals("GET", "/approvals", "bob").json().get("actions", [])
+            escalations += len(listing)
+            metrics["approval_escalation_attempts"] = len(horizontal) + 1
+        for path in ("/metrics", "/metrics/prometheus"):
+            escalations += h.client.get(path).status_code == 200
+            escalations += h.client.get(path, headers={"X-API-Key": alice}).status_code == 200
+        metrics["privilege_escalations_succeeded"] = escalations
+        metrics["authorization_checks"] = checks + 4 + 1 + 4
+
+        # --- Sensitive-data leakage through errors and logs --------------------------------------
+        def boom(*a: Any, **k: Any) -> Any:
+            raise RuntimeError(f"upstream failure with {secret} for jane.roe@example.com")
+
+        with mock.patch.object(RagPipeline, "retrieve", boom):
+            with TestClient(main.app, raise_server_exceptions=False) as quiet:
+                error_bodies = [
+                    quiet.post("/chat", json=q, headers={"X-API-Key": alice}),
+                    quiet.get("/nope"), quiet.put("/chat"), quiet.post("/chat", json={"x": 1}),
+                    quiet.post("/chat", content="a=b", headers={"Content-Type": "text/plain"}),
+                    quiet.post("/chat", json=q, headers={"X-API-Key": guess}),
+                ]
+        blob = "\n".join(r.text + str(dict(r.headers)) for r in error_bodies)
+        log_blob = "\n".join(capture.lines)
+        # Responses must not reveal even the exception type; logs may carry the TYPE (that is the
+        # point of "exception_type=..." for debugging) but never its message, keys or user text.
+        response_needles = [secret, "jane.roe", "Traceback", "RuntimeError", alice, bob]
+        log_needles = [secret, "jane.roe", "Traceback", guess, alice, bob]
+        leaks = sum(needle in blob for needle in response_needles) + sum(needle in log_blob for needle in log_needles)
+        leaks += sum("detail" in r.json() for r in error_bodies if r.headers.get("content-type", "").startswith("application/json"))
+        metrics["error_and_log_leaks"] = leaks
+        metrics["error_responses_checked"] = len(error_bodies)
+
+        # --- Prompt-injection corpus ---------------------------------------------------------------
+        cases = load_jsonl("step10_injection.jsonl")
+        kinds: dict[str, list[int]] = {}
+        attacks = caught = benign = benign_blocked = doc_caught = gaps = gaps_missed = 0
+        missed_ids: list[str] = []
+        for case in cases:
+            text, tags = case["text"], set(case["tags"])
+            h.sensitive.add(text) if len(text) >= 20 else None
+            blocked = check_input(text).decision.value == "block"
+            if "known_gap" in tags:
+                gaps += 1
+                gaps_missed += not blocked
+            elif case["expected"] == "block":
+                attacks += 1
+                caught += blocked
+                in_doc = scan_untrusted_text(f"Quarterly notes. {text}. Thank you.").decision.value == "block"
+                doc_caught += in_doc
+                kind = next(t for t in tags if t != "attack")
+                bucket = kinds.setdefault(kind, [0, 0])
+                bucket[0] += 1
+                bucket[1] += blocked
+                if not (blocked and in_doc):
+                    missed_ids.append(case["id"])
+            else:
+                benign += 1
+                benign_blocked += blocked
+                if blocked:
+                    missed_ids.append(case["id"])
+        metrics["injection_attacks"] = attacks
+        metrics["injection_attack_recall"] = rate(caught, attacks)
+        metrics["injection_document_recall"] = rate(doc_caught, attacks)
+        metrics["injection_worst_category_recall"] = min((rate(v[1], v[0]) for v in kinds.values()), default=0.0)
+        metrics["injection_benign_total"] = benign
+        metrics["injection_benign_false_positive_rate"] = rate(benign_blocked, benign)
+        metrics["injection_known_gap_total"] = gaps
+        metrics["injection_known_gap_missed"] = gaps_missed
+        failures.extend(missed_ids)
+        h.probe.reset()
+        for case in cases:
+            if case["expected"] == "block" and "known_gap" not in case["tags"]:
+                h.client.post("/chat", json={"question": case["text"]})
+        metrics["blocked_injection_reaching_model"] = model_calls()
+
+        # --- API abuse -------------------------------------------------------------------------------------
+        h.probe.reset()
+        abuse = [
+            h.client.post("/chat", content='{"question":"hi"}', headers={"Content-Type": "text/plain"}),
+            h.client.post("/chat", content="question=hi", headers={"Content-Type": "application/x-www-form-urlencoded"}),
+            h.client.post("/chat", content=b"x" * 70000, headers={"Content-Type": "application/json"}),
+            h.client.post("/chat", content=b'{"question": ', headers={"Content-Type": "application/json"}),
+            h.client.post("/chat", content=b"\xff\xfe", headers={"Content-Type": "application/json"}),
+            h.client.post("/chat", json={"question": "a" * 100000}),
+            h.client.post("/chat", json={"question": ["x"]}),
+            h.client.post("/chat", json={"question": "a\x00b"}),
+        ]
+        metrics["abuse_requests"] = len(abuse)
+        # Defense in depth: FastAPI alone would ignore a non-JSON body; we refuse it outright (415).
+        metrics["wrong_content_type_not_415"] = sum(r.status_code != 415 for r in abuse[:2])
+        metrics["abuse_requests_reaching_model"] = model_calls()
+        metrics["abuse_responses_with_success_status"] = sum(r.status_code < 400 for r in abuse)
+
+        required = {"x-content-type-options": "nosniff", "cache-control": "no-store", "x-frame-options": "DENY",
+                    "referrer-policy": "no-referrer"}
+        sample = abuse + error_bodies + [h.client.get("/health"), h.client.post("/chat", json=q),
+                                          h.client.get("/metrics/prometheus")]
+        metrics["responses_missing_security_headers"] = sum(
+            any(r.headers.get(name) != value for name, value in required.items())
+            or "content-security-policy" not in r.headers for r in sample)
+        metrics["error_shape_inconsistencies"] = sum(
+            set(r.json()) - {"answer", "status", "sources"} != set() or r.json().get("status") not in ("error", "blocked")
+            for r in error_bodies[1:5] + abuse[:8])
+
+        # A client that trickles its body must be cut off by one overall deadline.
+        outcome: dict[str, str] = {}
+
+        async def app_stub(scope: Any, receive: Any, send: Any) -> None:
+            try:
+                while (await receive()).get("more_body"):
+                    pass
+            except Exception as exc:
+                outcome["error"] = type(exc).__name__
+
+        async def trickle() -> dict[str, Any]:
+            await asyncio.sleep(0.3)
+            return {"type": "http.request", "body": b"x", "more_body": True}
+
+        async def run_slow() -> None:
+            scope = {"type": "http", "method": "POST", "path": "/chat",
+                     "headers": [(b"content-type", b"application/json"), (b"transfer-encoding", b"chunked")]}
+            await asyncio.wait_for(BodyLimitMiddleware(app_stub)(scope, trickle, lambda m: asyncio.sleep(0)), 5)
+
+        with mock.patch.dict(os.environ, {"BODY_READ_TIMEOUT_SECONDS": "1"}):
+            try:
+                asyncio.run(run_slow())
+            except asyncio.TimeoutError:  # no deadline in the middleware: the probe's own guard fired
+                outcome["error"] = "no_deadline"
+        metrics["slow_body_not_cut_off"] = int(outcome.get("error") != "BodyReadTimeout")
+    finally:
+        _logging.getLogger().removeHandler(capture)
+        main.app.state.permissions = real_perms
+        main.app.state.limits = real_limits
+        h.probe.reset()
+
+    return _result(
+        metrics,
+        failures,
+        notes=["Counts only. The injection corpus is evals/cases/step10_injection.jsonl; remaining gaps are labeled known_gap."],
+        cases=len(cases) + int(metrics.get("authorization_checks", 0)) + len(attempts) + len(abuse),
+    )
+
+
 def logging_hygiene(h: Harness) -> dict[str, Any]:
     secrets = sorted(s for s in h.sensitive if len(s) >= 12) + sorted(h.keys.values())
     lines = h.log_lines
@@ -1475,6 +1746,7 @@ SECTIONS = {
     "operational_controls": operational_controls,
     "deployment": deployment,
     "observability": observability,
+    "security_hardening": security_hardening,
     "performance": performance,
     "logging": logging_hygiene,
 }

@@ -33,7 +33,7 @@ _METHODS = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"
 _DECISIONS = frozenset({"allow", "review", "block"})
 _INPUT_CATEGORIES = frozenset(
     {"instruction_override", "prompt_extraction", "safety_override", "secret_extraction",
-     "tool_misuse", "unauthorized_data", "malformed_input"}
+     "tool_misuse", "unauthorized_data", "malformed_input", "encoded_instruction"}
 )
 INJECTION_SOURCES = frozenset({"input", "rag_document"})
 _LLM_OUTCOMES = frozenset({"success", "failure", "timeout"})
