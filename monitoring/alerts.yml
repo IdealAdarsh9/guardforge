@@ -106,3 +106,37 @@ groups:
         annotations:
           summary: "Instrumentation failures were contained"
           description: "Metrics, tracing or logging raised errors (the application kept serving). Check the exporter and logging configuration."
+
+      # --- Multi-instance (LIMITS_BACKEND=redis) -------------------------------------------
+      # While Redis is down every limited request (including the metrics scrape itself) is
+      # refused, so the instance may also show up as a failed scrape; alert on both.
+      - alert: GuardForgeSharedBackendDown
+        expr: min(guardforge_shared_backend_up) == 0
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: "An instance cannot reach the shared Redis backend"
+          description: "Requests needing limits are refused with 503 (fail closed). Check Redis health, the password/ACL and the network."
+
+      - alert: GuardForgeSharedBackendErrors
+        expr: sum(increase(guardforge_shared_backend_errors_total[5m])) > 0
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "Shared-backend calls are failing"
+          description: "Inspect guardforge_shared_backend_errors_total by operation; timeouts suggest Redis overload or a slow network."
+
+      - alert: GuardForgeSharedBackendBreakerOpen
+        expr: max(guardforge_shared_backend_breaker_open) == 1
+        for: 2m
+        labels: {severity: critical}
+        annotations:
+          summary: "The shared-backend circuit breaker keeps opening"
+          description: "An instance stopped calling Redis after repeated failures and is refusing limited requests."
+
+      - alert: GuardForgeConcurrencyLeasesExpiring
+        expr: increase(guardforge_shared_backend_leases_expired_total[30m]) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: "Model-call leases expired instead of being released"
+          description: "An instance died mid-call or a call outlived its lease. Repeated expiries mean LLM_TIMEOUT_SECONDS/retries exceed the lease length."

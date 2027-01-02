@@ -651,8 +651,14 @@ def test_real_backends_satisfy_the_interfaces():
             assert hasattr(cls, name), (cls.__name__, name)
 
 
-def test_only_the_memory_backend_exists_and_other_values_stop_startup(monkeypatch):
+def test_unknown_backends_and_an_unconfigured_shared_backend_stop_startup(monkeypatch):
+    # Step 11: "redis" is a real backend now, but it cannot start without REDIS_URL.
     monkeypatch.setenv("LIMITS_BACKEND", "redis")
+    monkeypatch.delenv("REDIS_URL", raising=False)
+    with pytest.raises(ConfigError) as exc:
+        validate_settings(get_settings())
+    assert "REDIS_URL" in str(exc.value)
+    monkeypatch.setenv("LIMITS_BACKEND", "memcached")
     with pytest.raises(ConfigError) as exc:
         validate_settings(get_settings())
     assert "LIMITS_BACKEND" in str(exc.value)

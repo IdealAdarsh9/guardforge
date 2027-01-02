@@ -24,9 +24,11 @@ from app.actions.permissions import PermissionPolicy, load_permissions
 from app.config import get_settings, validate_settings
 from app.guardrails import Decision, check_input
 from app.limits import (
+    BackendUnavailable,
     BudgetExceeded,
     BudgetUnavailable,
     LLMBusy,
+    Lease,
     Limits,
     build_limits,
     estimate_tokens,
@@ -130,6 +132,10 @@ async def lifespan(app: FastAPI):
         app.state.limits = build_limits(settings)
         if app.state.limits.budget_failed:
             logger.error("Could not open the usage database: LLM requests will be refused (fail closed)")
+        if app.state.limits.shared is not None:
+            # Not fatal on purpose: the limits fail closed (503) and /ready stays 503 until Redis
+            # answers, so an orchestrator can start instances and Redis in any order.
+            logger.info("Shared backend is %s", "reachable" if app.state.limits.shared.check() else "NOT reachable yet")
         app.state.rag = _load_pipeline()
     except BaseException:
         app.state.telemetry.shutdown()  # do not leave an exporter thread behind a failed start
@@ -147,6 +153,9 @@ async def lifespan(app: FastAPI):
         # SQLite transactions on short-lived connections, so nothing is left half-written.
         app.state.shutting_down = True
         close_client()
+        shared = getattr(getattr(app.state, "limits", None), "shared", None)
+        if shared is not None:
+            shared.close()
         app.state.telemetry.shutdown()  # flushes the bounded span queue, stops the exporter thread
         logger.info("Shut down cleanly")
 
@@ -331,11 +340,11 @@ def chat(
             prompt_chars(build_messages(request.question, chunks, allow_actions=bool(tools)), tool_schemas),
             settings.llm_max_output_tokens,
         )
-        denied = _admit_llm_call(http_request, caller, estimate)
+        denied, lease = _admit_llm_call(http_request, caller, estimate)
         if denied is not None:
             return denied
-        telemetry.llm_input_tokens(estimate - settings.llm_max_output_tokens)
-        try:
+        try:  # everything after admission is inside the try: the lease is always released
+            telemetry.llm_input_tokens(estimate - settings.llm_max_output_tokens)
             with telemetry.stage("llm_request"):
                 if not tools:
                     # The normal path (and the only one when actions are disabled).
@@ -345,7 +354,7 @@ def chat(
                     # recorded as "pending"; nothing runs until an approver approves it.
                     result = generate_answer_with_actions(request.question, chunks, tool_schemas)
         finally:
-            http_request.app.state.limits.gate.release()
+            lease.release()  # exactly this request's slot, whatever order requests finish in
         if not tools:
             return build_response(raw_answer, sources)
         has_text = bool(result.text and result.text.strip())
@@ -374,28 +383,33 @@ def chat(
         return _error(500, "Something went wrong. Please try again later.")
 
 
-def _admit_llm_call(http_request: Request, caller, estimate: int) -> JSONResponse | None:
-    """Take a concurrency slot and reserve budget. None means go ahead (slot held).
+def _admit_llm_call(http_request: Request, caller, estimate: int) -> tuple[JSONResponse | None, Lease | None]:
+    """Take a concurrency slot and reserve budget.
+
+    Returns (None, lease) to go ahead (the caller must release `lease`), or (response, None).
 
     Every failure path denies the request and leaves no slot held.
     """
     limits: Limits = http_request.app.state.limits
     state = http_request.state
     try:
-        limits.gate.acquire()
+        lease = limits.gate.acquire()
     except LLMBusy:
         state.outcome = "llm_failure"
         return _error(
             503, "The assistant is busy. Please try again shortly.", headers={"Retry-After": "1"}
-        )
+        ), None
+    except BackendUnavailable:  # shared concurrency state unreachable: deny (fail closed)
+        state.outcome = "unavailable"
+        return _error(503, "The service is temporarily unavailable. Please try again later.", headers={"Retry-After": "5"}), None
     if not limits.budget_enabled:
-        return None
+        return None, lease
     try:
         if limits.budget is None:
             raise BudgetUnavailable
         limits.budget.reserve(caller.identity_hash, caller.budget_anonymous, estimate)
     except BudgetExceeded as exc:
-        limits.gate.release()
+        lease.release()
         state.outcome = "budget_exceeded"
         telemetry.budget_rejected(exc.scope)
         limits.budget.audit_event("budget_exceeded", caller.identity_hash, "/chat", exc.scope)
@@ -403,13 +417,13 @@ def _admit_llm_call(http_request: Request, caller, estimate: int) -> JSONRespons
             429,
             "The daily usage limit has been reached. Please try again later.",
             headers={"Retry-After": str(exc.retry_after)},
-        )
+        ), None
     except Exception:  # BudgetUnavailable, or anything unexpected: deny (fail closed)
         telemetry.budget_rejected("unavailable")
-        limits.gate.release()
+        lease.release()
         state.outcome = "unavailable"
-        return _error(503, "The service is temporarily unavailable. Please try again later.")
-    return None
+        return _error(503, "The service is temporarily unavailable. Please try again later."), None
+    return None, lease
 
 
 @app.get("/usage")
@@ -463,6 +477,11 @@ def metrics(http_request: Request):
         "llm_in_flight": limits.gate.in_flight,
         "rate_limit_tracked_identities": limits.rate.tracked() if limits.rate else 0,
     }
+    snapshot["shared_backend"] = (
+        None if limits.shared is None
+        else {"backend": "redis", "up": bool(limits.shared.up), "breaker_open": limits.shared.breaker_open,
+              "recoveries": limits.shared.recoveries}
+    )
     snapshot["budget_today"] = None
     if limits.budget is not None:
         try:
@@ -495,6 +514,9 @@ def metrics_prometheus(http_request: Request):
     def refresh(prom) -> None:
         prom.llm_in_flight.set(limits.gate.in_flight)
         prom.tracked.set(limits.rate.tracked() if limits.rate else 0)
+        if limits.shared is not None:
+            prom.backend_up.set(1 if limits.shared.up else 0)
+            prom.backend_breaker_open.set(1 if limits.shared.breaker_open else 0)
         prom.ready.set(1 if readiness(http_request.app) else 0)
 
     body, content_type = tele.prom.render(refresh)

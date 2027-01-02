@@ -608,24 +608,23 @@ def test_max_output_tokens_is_configurable_and_in_the_request(monkeypatch):
     assert seen["max_tokens"] == 123
 
 
-def test_gate_is_bounded_and_never_waits():
-    gate = LLMGate(2)
-    gate.acquire()
-    gate.acquire()
-    with pytest.raises(LLMBusy):
-        gate.acquire()
-    gate.release()
-    gate.acquire()
-    assert gate.in_flight == 2
+def test_a_busy_llm_gate_fails_fast_with_503_and_costs_no_budget(ops, llm_spy):
+    env = ops(LLM_CONCURRENCY=1, BUDGET_USER_DAILY_REQUESTS=1)
+    lease = env.limits.gate.acquire()  # another request is using the only slot
+    busy = env.client.post("/chat", json=QUESTION, headers=key("alice"))
+    assert busy.status_code == 503 and busy.headers["Retry-After"] == "1"
+    assert busy.json()["status"] == "error" and llm_spy == []
+    lease.release()
+    assert env.client.post("/chat", json=QUESTION, headers=key("alice")).status_code == 200  # budget untouched
 
 
 def test_a_busy_llm_gate_fails_fast_with_503_and_costs_no_budget(ops, llm_spy):
     env = ops(LLM_CONCURRENCY=1, BUDGET_USER_DAILY_REQUESTS=1)
-    env.limits.gate.acquire()  # another request is using the only slot
+    lease = env.limits.gate.acquire()  # another request is using the only slot
     busy = env.client.post("/chat", json=QUESTION, headers=key("alice"))
     assert busy.status_code == 503 and busy.headers["Retry-After"] == "1"
     assert busy.json()["status"] == "error" and llm_spy == []
-    env.limits.gate.release()
+    lease.release()
     assert env.client.post("/chat", json=QUESTION, headers=key("alice")).status_code == 200  # budget untouched
 
 

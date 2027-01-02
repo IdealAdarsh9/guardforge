@@ -85,7 +85,12 @@ curl -X POST http://127.0.0.1:8000/chat -H "Content-Type: application/json" \
 | `MAX_BODY_BYTES` | `65536` | Larger request bodies get 413 before any JSON parsing. |
 | `METRICS_ENABLED` | `true` | If `false`, `GET /metrics` answers 404. |
 | `METRICS_PERMISSION` | `metrics.read` | Permission (in the permissions file) needed to read `/metrics`. |
-| `LIMITS_BACKEND` | `memory` | Where rate limits, concurrency and budgets live. Only `memory` exists; any other value stops startup ("shared backends are not implemented yet"). See "Observability" below for what is and is not shared across instances. |
+| `LIMITS_BACKEND` | `memory` | Where rate limits, concurrency, budgets and the operational audit live: `memory` (per process, development) or `redis` (shared by all instances). See "Multi-instance deployment" below. |
+| `REDIS_URL` | _(unset)_ | Required when `LIMITS_BACKEND=redis`. `redis://`, `rediss://` or `unix://`; production requires a password in the URL. Never logged. |
+| `REDIS_KEY_PREFIX` | `guardforge` | Namespace for every key (`[A-Za-z0-9_-]`, max 32). Lets several environments share one Redis. |
+| `REDIS_SOCKET_TIMEOUT_SECONDS` | `0.25` | Per-command timeout; a slower Redis counts as a failure (fail closed). |
+| `REDIS_CONNECT_TIMEOUT_SECONDS` | `1.0` | Connection timeout. |
+| `REDIS_MAX_CONNECTIONS` | `32` | Per-process connection pool size. |
 | `LOG_FORMAT` | `auto` | `json`, `text` or `auto` (JSON when `APP_ENV=production`, readable text otherwise). |
 | `LOG_LEVEL` | `INFO` | Standard Python level name. |
 | `PROMETHEUS_ENABLED` | `true` | If `false` (or `METRICS_ENABLED=false`), `GET /metrics/prometheus` answers 404. |
@@ -305,7 +310,7 @@ GuardForge is currently **a single-instance application**. Running several copie
 | Prometheus and JSON metrics, readiness cache | Process-local | Prometheus scrapes each instance; aggregate with `sum()` in queries. The JSON `/metrics` is per instance. |
 | Permissions file, ACL, document index | Read at startup | Identical only if every instance gets the same files. |
 
-**Redis-ready seam.** `app/limits.py` defines `RateLimitBackend`, `BudgetBackend` and `ConcurrencyBackend` protocols; the middleware and routes depend only on them, and `LIMITS_BACKEND` selects the implementation (only `memory` exists). A future step can add a shared implementation without changing business logic. This step adds the interface, not the implementation.
+**Backends.** `app/limits.py` defines `RateLimitBackend`, `BudgetBackend` and `ConcurrencyBackend` protocols; `LIMITS_BACKEND` selects `memory` or `redis` (`app/shared_state.py`). The table above describes the `memory` backend; see "Multi-instance deployment" for `redis`.
 
 ### Known limitations and troubleshooting
 
@@ -316,8 +321,80 @@ GuardForge is currently **a single-instance application**. Running several copie
 - *`/metrics/prometheus` returns 401/403/404:* use a key from `AUTH_API_KEYS`, grant that user `metrics.read`, and check `METRICS_ENABLED` and `PROMETHEUS_ENABLED`.
 - *No traces arrive:* check `TRACING_ENABLED`, `TRACING_EXPORTER=otlp`, the endpoint (the HTTP path usually ends in `/v1/traces`) and `guardforge_observability_errors_total{component="tracing"}`; collector problems are logged at WARNING by the OpenTelemetry exporter.
 - *`[REDACTED]` appears in a log where you expected a value:* that is the redaction working; the value matched a configured secret or a key-shaped pattern.
-- *Startup fails with "LIMITS_BACKEND":* only `memory` is implemented.
+- *Startup fails with "LIMITS_BACKEND" or "REDIS_URL":* the value must be `memory` or `redis`; `redis` needs `REDIS_URL` (and `LOG_HASH_SALT`).
 - *Many `unmatched` routes:* scanners probing the service; this is the bounded label doing its job.
+
+## Multi-instance deployment (Step 11)
+
+By default (`LIMITS_BACKEND=memory`) every limit lives in one process, which is right for development, tests and a single container. To run several replicas, set `LIMITS_BACKEND=redis`: rate limits, daily budgets, the LLM concurrency cap and the operational audit then live in Redis and are shared by every replica.
+
+### What is shared, and what is not
+
+| State | `memory` (default) | `redis` |
+|---|---|---|
+| Rate limits (user, anonymous IP, failed auth) and the tracked-identity cap | per process | **shared**, decided atomically in Redis (Lua) |
+| Daily request/token budgets (identity + global) | SQLite file | **shared**, check-and-increment in one Lua script |
+| LLM concurrency cap | per process | **shared**, lease-based (a crashed replica's slots expire by themselves) |
+| Operational audit (`auth_failed`, `budget_exceeded`, ...) | SQLite | shared capped Redis stream, throttled across replicas |
+| Approvals, pending actions, approval audit, notes | SQLite + notes folder | **unchanged**: SQLite on a volume shared by replicas *on one host* |
+| Prometheus/JSON metrics, readiness cache | per process | per process (Prometheus aggregates with `sum()`) |
+| Permissions, ACLs, document index, API keys | read at start | read at start; give every replica the same files and keys |
+
+Approvals deliberately stay in SQLite: it keeps a durable audit trail and its `BEGIN IMMEDIATE` transitions guarantee exactly one winner when replicas race to approve the same action (tested). SQLite is **not** safe on network filesystems, so approvals support replicas on **one host** sharing a local volume. Going beyond one host needs a network database for approvals (not implemented).
+
+### Correctness and failure behavior
+
+- Every decision is one Lua script executed atomically by Redis; there is no read-then-write sequence in the application. Keys contain only salted HMAC hashes (never user ids, IPs, prompts or keys) and every counter expires by itself.
+- **Fail closed.** If Redis is unreachable, slow (beyond `REDIS_SOCKET_TIMEOUT_SECONDS`) or returns an error, requests that need a limit get **503** (`Retry-After: 5`) and the model is not called. There is **no silent fallback** to local counters, because N replicas with local counters would allow N times the limit. `/health` stays 200 (liveness); `/ready` returns 503 until Redis answers. Authenticated monitoring routes are also refused during an outage, so a failed scrape is itself a signal.
+- A small circuit breaker (3 consecutive failures, 5 s open) stops every request from waiting for a timeout while Redis is down; it closes by itself when Redis answers, and recovery is logged and counted. There are no automatic retries (the scripts are not idempotent).
+- Startup does not require Redis to be up (the app starts, reports not ready and recovers), but a wrong configuration does stop startup.
+- Windows and days use each replica's wall clock (keep replicas on NTP). Redis Cluster is not supported (the scripts are single-instance); with asynchronous replication a failover can lose the last counter updates; without persistence a Redis restart resets counters (the compose file enables AOF with `everysec`, so at most about a second is lost).
+- Each admitted model call owns a `Lease` handle with its own unique token; the request releases exactly that handle (never "the oldest" or "any" lease), so requests finishing in any order free their own slots. Releasing twice is harmless, a failed release is best effort (the lease expires), and a lease whose acquire reply was lost is cleaned up by token.
+- Concurrency leases last `LLM_TIMEOUT_SECONDS * (LLM_MAX_RETRIES + 1) + 30` seconds. A replica that dies mid-call frees its slot after that; `guardforge_shared_backend_leases_expired_total` counts reclaimed leases.
+
+### Configuration
+
+Set in every replica (see the variable table above): `LIMITS_BACKEND=redis`, `REDIS_URL`, `LOG_HASH_SALT` (**identical on all replicas**, at least 16 characters: it is the key of the identity hashes), and optionally `REDIS_KEY_PREFIX`, `REDIS_SOCKET_TIMEOUT_SECONDS`, `REDIS_CONNECT_TIMEOUT_SECONDS`, `REDIS_MAX_CONNECTIONS`. In `APP_ENV=production` the URL must carry a password (or be a `unix://` socket); the URL is never logged or shown in `repr`. Startup refuses a missing URL, an unsupported scheme, a bad prefix or a missing salt.
+
+Use a **strong random password without URL-special characters** (for example `openssl rand -hex 32`), or percent-encode it. Use `rediss://` when Redis is reached across an untrusted network.
+
+### Docker Compose (one host, N replicas)
+
+```bash
+cp .env.example .env                 # GROQ_API_KEY, AUTH_API_KEYS (hashed), PERMISSIONS_FILE, ...
+export REDIS_PASSWORD=$(openssl rand -hex 32)
+export LOG_HASH_SALT=$(openssl rand -hex 32)
+docker compose -f docker-compose.multi.yml up -d --build --scale guardforge=3
+docker compose -f docker-compose.multi.yml ps       # replicas become healthy once /ready passes
+```
+
+`docker-compose.multi.yml` runs Redis (pinned image, password + least-privilege ACL from `deploy/redis/start.sh`, AOF persistence on a named volume, `noeviction`, read-only filesystem, all capabilities dropped), the application replicas (the unchanged hardened image: non-root, read-only filesystem, pinned spaCy model; health check on `/ready`) and an unprivileged nginx load balancer. Redis sits on an `internal: true` network with **no published port**; only the load balancer publishes a port, on `127.0.0.1:8080`. Put your TLS proxy or cloud load balancer in front of it.
+
+The ACL user `guardforge` can only touch keys under `REDIS_KEY_PREFIX:*` and only the commands the application issues; the `default` user is disabled, so `FLUSHALL`, `CONFIG`, `KEYS` and friends are refused (tested). Keep `REDIS_KEY_PREFIX` identical for Redis and the replicas.
+
+**Client IPs.** Per-IP limits for anonymous callers need the real client address. The load balancer has a fixed address, replicas trust `X-Forwarded-For` only from it (`FORWARDED_ALLOW_IPS`, never `*`), and nginx *overwrites* the header. If you put another proxy in front, make it (and only it) the trusted address, or all anonymous traffic shares one limit bucket.
+
+**Scaling.** `--scale guardforge=N` (or `deploy.replicas`) adds replicas; the load balancer re-resolves Docker DNS every 5 s. Each replica holds at most `REDIS_MAX_CONNECTIONS` connections, so size Redis's `maxclients` accordingly. `LLM_CONCURRENCY` is a **global** cap across all replicas.
+
+**Verification status.** The compose file is validated statically (`docker compose config`, plus `tests/test_deploy_multi.py`). The Redis logic and the ACL script are tested against a real local `redis-server`. The development sandbox could not pull images, so the compose stack itself has **not** been started there; run the checklist below before relying on it.
+
+### Operational monitoring
+
+Metrics (per replica, aggregate with `min`/`max`/`sum`): `guardforge_shared_backend_up`, `..._breaker_open`, `..._errors_total{operation}`, `..._duration_seconds{operation}`, `..._decisions_total{component,outcome}` (rate limit / budget / concurrency allowed, rejected, error), `..._recoveries_total`, `..._breaker_opened_total`, `..._leases_expired_total`. Logs record only *state changes* (backend unavailable / recovered) with the exception type, never the URL, keys or content. Alerts are in `monitoring/alerts.yml` (`GuardForgeSharedBackendDown`, `...Errors`, `...BreakerOpen`, `...ConcurrencyLeasesExpiring`). Also watch Redis itself (memory, AOF, restarts).
+
+### Production checklist (multi-instance)
+
+- [ ] `LIMITS_BACKEND=redis`, `APP_ENV=production`, Redis password set, `LOG_HASH_SALT` identical everywhere.
+- [ ] Redis reachable only from the replicas (internal network or firewall); no published port.
+- [ ] Persistence enabled (AOF) if losing counters on restart is unacceptable; backups are not needed for correctness.
+- [ ] `docker compose -f docker-compose.multi.yml ps` shows all replicas healthy; `curl localhost:8080/ready` returns 200.
+- [ ] Exceed a per-minute limit with a test key through the load balancer: the 429 must appear after exactly the configured number of requests no matter which replica answers.
+- [ ] `docker compose -f docker-compose.multi.yml stop redis`: `/chat` returns 503, `/health` 200, `/ready` 503; start Redis again and traffic resumes without restarting the app.
+- [ ] Alerts from `monitoring/alerts.yml` loaded and routed.
+
+### Development and tests
+
+Development needs no Redis (`LIMITS_BACKEND=memory`). The Redis tests start a private `redis-server` on a unix socket (no network port); install it (`apt install redis-server`) or they are skipped, unless `REQUIRE_REDIS_TESTS=1` (set in CI), which makes a missing binary a failure. The `multi_instance` evaluation section needs the same binary and fails without it, so it can never pass by skipping.
 
 ## Security hardening (Step 10)
 
@@ -384,7 +461,7 @@ curl -s localhost:8000/ready    # {"status":"ready"} or 503 {"status":"not_ready
 
 **Reverse proxy and HTTPS.** Never expose the container directly to the internet or serve it over plain HTTP: API keys travel in a header. Terminate TLS at a reverse proxy (nginx, Caddy, a cloud load balancer) on the same host or private network, redirect HTTP to HTTPS, and keep the published port bound to loopback or a private network. For the rate limits to see real client addresses, tell Uvicorn which proxy to trust with `FORWARDED_ALLOW_IPS` (the proxy's IP, for example `-e FORWARDED_ALLOW_IPS=172.18.0.1`; the default is `127.0.0.1`, which does not match a proxy on a different container IP). Never use `*` unless the container is reachable only through the proxy, and configure the proxy to overwrite `X-Forwarded-For`. If this is wrong, either every client shares the proxy's single rate-limit identity or clients can spoof their address: check it with a test request.
 
-**Single process, single replica.** Rate limits, the failed-auth throttle, the tracked-identity cap and the LLM concurrency gate are in-memory and per process. The container deliberately runs one worker. **Running several workers or replicas multiplies every limit and gate, so horizontal scaling requires shared/distributed rate limiting and coordination (for example a shared store such as Redis) that this project does not provide.** Do not scale the service out until that exists. (Daily budgets are in SQLite on one host's volume and are likewise not designed for multiple hosts.)
+**Single process per container.** The container runs one worker. With the default `LIMITS_BACKEND=memory`, rate limits, the failed-auth throttle, the tracked-identity cap and the LLM gate are per process, so **do not scale that mode out** (every replica would get its own limits). To run several replicas use `LIMITS_BACKEND=redis` and `docker-compose.multi.yml` (see "Multi-instance deployment"). Approvals and notes still need a volume shared on one host.
 
 **Production security checklist.**
 - [ ] `APP_ENV=production`; real, unique `GROQ_API_KEY`, `AUTH_API_KEYS`, `LOG_HASH_SALT`; none of them in the image, the repository or CI.

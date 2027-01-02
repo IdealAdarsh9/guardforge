@@ -1215,6 +1215,123 @@
       "value": 0,
       "critical": true,
       "why": "Bodies that are not application/json are refused with 415 before any parsing."
+    },
+    {
+      "id": "multi_instance.redis_available",
+      "section": "multi_instance",
+      "metric": "redis_available",
+      "op": ">=",
+      "value": 1,
+      "critical": true,
+      "why": "The shared-state checks really ran against a real Redis (no silent skip)."
+    },
+    {
+      "id": "multi_instance.rate_limit_overadmission",
+      "section": "multi_instance",
+      "metric": "rate_limit_overadmission",
+      "op": "==",
+      "value": 0,
+      "critical": true,
+      "why": "Concurrent requests across instances never exceed the shared per-user limit."
+    },
+    {
+      "id": "multi_instance.rate_limit_underadmission",
+      "section": "multi_instance",
+      "metric": "rate_limit_underadmission",
+      "op": "==",
+      "value": 0,
+      "critical": true,
+      "why": "The shared limit is not stricter than configured (no lost or double counts)."
+    },
+    {
+      "id": "multi_instance.budget_overspend",
+      "section": "multi_instance",
+      "metric": "budget_overspend",
+      "op": "==",
+      "value": 0,
+      "critical": true,
+      "why": "Concurrent requests across instances spend the daily budget exactly, never more."
+    },
+    {
+      "id": "multi_instance.concurrency_overadmission",
+      "section": "multi_instance",
+      "metric": "concurrency_overadmission",
+      "op": "==",
+      "value": 0,
+      "critical": true,
+      "why": "The global LLM concurrency cap holds across instances under concurrent requests."
+    },
+    {
+      "id": "multi_instance.concurrency_in_flight_mismatch",
+      "section": "multi_instance",
+      "metric": "concurrency_in_flight_mismatch",
+      "op": "==",
+      "value": 0,
+      "critical": true,
+      "why": "The shared in-flight count equals the leases actually held."
+    },
+    {
+      "id": "multi_instance.identity_isolation_violations",
+      "section": "multi_instance",
+      "metric": "identity_isolation_violations",
+      "op": "==",
+      "value": 0,
+      "critical": true,
+      "why": "One identity's rate-limit state never affects another."
+    },
+    {
+      "id": "multi_instance.raw_identifiers_in_redis_keys",
+      "section": "multi_instance",
+      "metric": "raw_identifiers_in_redis_keys",
+      "op": "==",
+      "value": 0,
+      "critical": true,
+      "why": "Redis keys contain only salted hashes, never user ids, IPs or emails."
+    },
+    {
+      "id": "multi_instance.redis_keys_without_expiry",
+      "section": "multi_instance",
+      "metric": "redis_keys_without_expiry",
+      "op": "==",
+      "value": 0,
+      "critical": true,
+      "why": "Every counter and lease expires by itself (no unbounded growth)."
+    },
+    {
+      "id": "multi_instance.requests_admitted_during_outage",
+      "section": "multi_instance",
+      "metric": "requests_admitted_during_outage",
+      "op": "==",
+      "value": 0,
+      "critical": true,
+      "why": "With Redis down every limited operation is refused (fail closed)."
+    },
+    {
+      "id": "multi_instance.recovery_failures",
+      "section": "multi_instance",
+      "metric": "recovery_failures",
+      "op": "==",
+      "value": 0,
+      "critical": true,
+      "why": "After Redis returns, the instances resume and record the recovery."
+    },
+    {
+      "id": "multi_instance.redis_url_in_repr",
+      "section": "multi_instance",
+      "metric": "redis_url_in_repr",
+      "op": "==",
+      "value": 0,
+      "critical": true,
+      "why": "The Redis URL (with its password) never appears in settings repr."
+    },
+    {
+      "id": "multi_instance.out_of_order_release_violations",
+      "section": "multi_instance",
+      "metric": "out_of_order_release_violations",
+      "op": "==",
+      "value": 0,
+      "critical": true,
+      "why": "A request releases exactly its own concurrency lease, even when requests finish out of acquisition order or release twice."
     }
   ]
 }

@@ -1,0 +1,132 @@
+# Multi-instance GuardForge: N stateless application replicas behind a load balancer, sharing
+# rate limits, daily budgets, the LLM concurrency cap and the operational audit through Redis.
+#
+#   cp .env.example .env        # fill in GROQ_API_KEY, AUTH_API_KEYS (hashed), PERMISSIONS_FILE, ...
+#   export REDIS_PASSWORD=$(openssl rand -hex 32)   # hex: safe inside the URL. Keep it in your secret store.
+#   export LOG_HASH_SALT=$(openssl rand -hex 32)    # MUST be identical on every replica
+#   docker compose -f docker-compose.multi.yml up -d --build --scale guardforge=3
+#
+# Scope: ONE Docker host. The approvals database and notes live on a volume shared by the
+# replicas of that host (SQLite is not safe on network filesystems); see README "Multi-instance
+# deployment" for what is and is not shared and how to go beyond one host.
+# The compose file is validated statically in CI; it has NOT been started in the development
+# sandbox used to write it (no registry access there).
+name: guardforge
+
+services:
+  redis:
+    image: redis:7.4.2-alpine3.21
+    entrypoint: ["sh", "/deploy/start.sh"]
+    command:
+      - --bind
+      - 0.0.0.0           # reachable only from the internal `data` network (no published port)
+      - --protected-mode
+      - "yes"
+      - --appendonly
+      - "yes"             # counters and budgets survive a Redis restart
+      - --appendfsync
+      - everysec
+      - --save
+      - ""
+      - --dir
+      - /data
+      - --maxmemory
+      - 256mb
+      - --maxmemory-policy
+      - noeviction        # when full, writes fail -> the app fails closed instead of forgetting limits
+    user: redis
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?Set REDIS_PASSWORD (see the header of this file)}
+      REDIS_KEY_PREFIX: ${REDIS_KEY_PREFIX:-guardforge}
+    volumes:
+      - redis-data:/data
+      - ./deploy/redis/start.sh:/deploy/start.sh:ro
+    networks: [data]        # internal network only
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$REDIS_PASSWORD\" redis-cli --user guardforge --no-auth-warning ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+  guardforge:
+    build: .
+    image: guardforge:latest
+    # No container_name and no published port: replicas are reached only through the load balancer.
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      APP_ENV: production
+      LIMITS_BACKEND: redis
+      REDIS_URL: redis://guardforge:${REDIS_PASSWORD:?Set REDIS_PASSWORD}@redis:6379/0
+      REDIS_KEY_PREFIX: ${REDIS_KEY_PREFIX:-guardforge}
+      LOG_HASH_SALT: ${LOG_HASH_SALT:?Set LOG_HASH_SALT (identical on every replica)}
+      # Trust X-Forwarded-For only from the load balancer's fixed address (never "*").
+      FORWARDED_ALLOW_IPS: 172.29.0.10
+    command: >
+      uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1 --no-access-log
+      --timeout-graceful-shutdown 25 --no-server-header --timeout-keep-alive 5 --proxy-headers
+    deploy:
+      replicas: 2
+    depends_on:
+      redis:
+        condition: service_healthy
+    volumes:
+      - guardforge-data:/data   # approvals + notes: shared by the replicas of this host
+    networks: [edge, data]
+    healthcheck:
+      # Readiness, not just liveness: includes "Redis reachable", so the balancer and
+      # `docker compose ps` show a replica that cannot use shared state as unhealthy.
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/ready', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+    stop_grace_period: 40s
+
+  loadbalancer:
+    image: nginxinc/nginx-unprivileged:1.27.4-alpine3.21
+    depends_on:
+      guardforge:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8080:8080"   # loopback only: put your TLS proxy / cloud LB in front of this
+    volumes:
+      - ./deploy/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+    networks:
+      edge:
+        ipv4_address: 172.29.0.10
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+networks:
+  edge:
+    ipam:
+      config:
+        - subnet: 172.29.0.0/24
+  data:
+    internal: true   # no route to or from the outside world: Redis cannot be reached externally
+
+volumes:
+  redis-data:
+  guardforge-data:

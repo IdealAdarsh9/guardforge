@@ -2,6 +2,7 @@
 
 import os
 import re
+from urllib.parse import urlparse
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -66,6 +67,12 @@ class Settings:
     # Where operational controls keep their state. Only "memory" exists (rate limits and
     # the concurrency gate are per process; budgets are SQLite on one host).
     limits_backend: str = "memory"
+    # Shared backend (LIMITS_BACKEND=redis). The URL can contain the password: never logged.
+    redis_url: str = field(default="", repr=False)
+    redis_key_prefix: str = "guardforge"
+    redis_socket_timeout_seconds: float = 0.25
+    redis_connect_timeout_seconds: float = 1.0
+    redis_max_connections: int = 32
     # Step 10 API hardening.
     body_read_timeout_seconds: float = 10.0  # whole request body, anti slow-loris
     hsts_enabled: bool = False  # set true only when TLS terminates in front of the app
@@ -193,6 +200,11 @@ def get_settings() -> Settings:
         max_doc_bytes=int(os.getenv("MAX_DOC_BYTES", "1000000")),
         retrieval_top_k=int(os.getenv("RETRIEVAL_TOP_K", "4")),
         max_context_chars=int(os.getenv("MAX_CONTEXT_CHARS", "6000")),
+        redis_url=os.getenv("REDIS_URL", "").strip(),
+        redis_key_prefix=os.getenv("REDIS_KEY_PREFIX", "guardforge").strip(),
+        redis_socket_timeout_seconds=_env_float("REDIS_SOCKET_TIMEOUT_SECONDS", 0.25),
+        redis_connect_timeout_seconds=_env_float("REDIS_CONNECT_TIMEOUT_SECONDS", 1.0),
+        redis_max_connections=_env_int("REDIS_MAX_CONNECTIONS", 32),
         body_read_timeout_seconds=_env_float("BODY_READ_TIMEOUT_SECONDS", 10.0),
         hsts_enabled=_env_bool("HSTS_ENABLED", False),
         api_keys=_parse_api_keys(os.getenv("AUTH_API_KEYS", "")),
@@ -257,6 +269,9 @@ _RANGES: tuple[tuple[str, float, float], ...] = (
     ("rate_limit_auth_fail_per_hour", 1, 10000000),
     ("rate_limit_max_tracked", 100, 1000000),
     ("body_read_timeout_seconds", 1, 120),
+    ("redis_socket_timeout_seconds", 0.05, 5),
+    ("redis_connect_timeout_seconds", 0.1, 10),
+    ("redis_max_connections", 2, 512),
     ("budget_user_daily_requests", 1, 100000000),
     ("budget_user_daily_tokens", 1, 10**12),
     ("budget_anon_daily_requests", 1, 100000000),
@@ -292,8 +307,10 @@ def validate_settings(settings: Settings | None = None) -> Settings:
         raise ConfigError("MAX_BODY_BYTES must be at least MAX_QUESTION_CHARS")
     if not settings.metrics_permission:
         raise ConfigError("METRICS_PERMISSION must not be empty")
-    if settings.limits_backend != "memory":
-        raise ConfigError("LIMITS_BACKEND must be 'memory' (shared backends are not implemented yet)")
+    if settings.limits_backend not in ("memory", "redis"):
+        raise ConfigError("LIMITS_BACKEND must be 'memory' or 'redis'")
+    if settings.limits_backend == "redis":
+        _validate_redis(settings)
     if settings.log_format not in ("auto", "json", "text"):
         raise ConfigError("LOG_FORMAT must be auto, json or text")
     if settings.log_level not in ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"):
@@ -310,6 +327,28 @@ def validate_settings(settings: Settings | None = None) -> Settings:
     if settings.app_env == "production":
         _validate_production(settings)
     return settings
+
+
+def _validate_redis(settings: Settings) -> None:
+    """Shared-backend settings. Messages name the variable only, never a value (the URL may
+    contain the password)."""
+    url = settings.redis_url
+    if not url:
+        raise ConfigError("REDIS_URL is required when LIMITS_BACKEND=redis")
+    if not url.lower().startswith(("redis://", "rediss://", "unix://")):
+        raise ConfigError("REDIS_URL must start with redis://, rediss:// or unix://")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", settings.redis_key_prefix):
+        raise ConfigError("REDIS_KEY_PREFIX must be 1-32 characters of letters, digits, _ or -")
+    # Every instance must derive the SAME identity hashes, so the salt must be configured
+    # (the SQLite-stored random salt of the single-process mode cannot be shared).
+    if not settings.log_hash_salt or len(settings.log_hash_salt) < _MIN_SECRET_LENGTH:
+        raise ConfigError(
+            f"LOG_HASH_SALT is required when LIMITS_BACKEND=redis (at least {_MIN_SECRET_LENGTH} characters, "
+            "identical on every instance)"
+        )
+    if settings.app_env == "production" and not url.lower().startswith("unix://"):
+        if not urlparse(url).password:
+            raise ConfigError("REDIS_URL must include a password when APP_ENV=production")
 
 
 def _is_placeholder(value: str) -> bool:
@@ -343,7 +382,9 @@ def _validate_production(settings: Settings) -> None:
     if not settings.budgets_enabled:
         raise ConfigError("BUDGETS_ENABLED must be true when APP_ENV=production")
     # Durable state must be placed deliberately, not in a relative development default.
-    required = ["USAGE_DB", "PERMISSIONS_FILE"]
+    required = ["PERMISSIONS_FILE"]
+    if settings.limits_backend == "memory":
+        required.append("USAGE_DB")  # budgets live in Redis otherwise
     if settings.actions_enabled:
         required += ["APPROVALS_DB", "NOTES_DIR"]
     for name in required:
