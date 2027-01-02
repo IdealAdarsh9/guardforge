@@ -72,3 +72,24 @@ def _isolated_usage_db(tmp_path, monkeypatch):
     # Step 7: the daily budgets live in SQLite. Every test gets its own file so
     # usage never leaks between tests or into data/usage.db.
     monkeypatch.setenv("USAGE_DB", str(tmp_path / "usage.db"))
+
+
+# --- Shared-state (Redis) fixtures -----------------------------------------------------------
+
+
+@pytest.fixture(scope="session")
+def _redis_server():
+    from tests.redis_support import LocalRedis
+
+    server = LocalRedis()
+    yield server
+    server.close()
+
+
+@pytest.fixture
+def redis_server(_redis_server):
+    """A running private Redis, with a fresh empty database for every test."""
+    if _redis_server.proc is None:
+        _redis_server.start()
+    _redis_server.cli("flushall")
+    return _redis_server

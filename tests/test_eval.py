@@ -432,3 +432,79 @@ def test_detects_error_bodies_that_echo_internals(monkeypatch, harness):
 
     monkeypatch.setattr(app_main, "_error", leaky)
     assert _hard(harness)["error_and_log_leaks"] > 0
+
+
+# --- Step 11: multi_instance section must notice broken shared-state behaviour ---------------
+
+
+def _multi(harness):
+    from tests.redis_support import require_redis
+
+    require_redis()
+    return sections.multi_instance(harness)["metrics"]
+
+
+def test_multi_instance_eval_passes_on_the_real_backend(harness):
+    metrics = _multi(harness)
+    assert metrics["redis_available"] == 1
+    checks = run_eval.evaluate_thresholds({"multi_instance": {"metrics": metrics}}, THRESHOLDS)
+    assert [c for c in checks if c["section"] == "multi_instance" and not c["passed"]] == []
+
+
+def test_multi_instance_eval_detects_a_non_atomic_rate_limiter(monkeypatch, harness):
+    from app import shared_state
+    from app.limits import RateLimited
+
+    def racy_hit(self, kind, identity):  # read, (yield), then write: the unsafe sequence
+        import time
+
+        per_minute, _ = self._rules[kind]
+        key = self._s.key("rl", kind, self._hash("rl:" + kind, identity), "racy")
+        seen = int(self._s.call("rate_limit", lambda: self._s.client.get(key)) or 0)
+        time.sleep(0.002)
+        if seen >= per_minute:
+            raise RateLimited(retry_after=1)
+        self._s.call("rate_limit", lambda: self._s.client.set(key, seen + 1, ex=120))
+
+    monkeypatch.setattr(shared_state.RedisRateLimiter, "hit", racy_hit)
+    assert _multi(harness)["rate_limit_overadmission"] > 0
+
+
+def test_multi_instance_eval_detects_fail_open_on_outage(monkeypatch, harness):
+    from app import shared_state
+
+    original = shared_state.SharedRedis.call
+
+    def fail_open(self, operation, fn):
+        try:
+            return original(self, operation, fn)
+        except Exception:
+            return 0  # pretend "allowed"
+
+    monkeypatch.setattr(shared_state.SharedRedis, "call", fail_open)
+    assert _multi(harness)["requests_admitted_during_outage"] > 0
+
+
+def test_multi_instance_eval_detects_raw_identifiers_in_keys(monkeypatch, harness):
+    from app.limits import Hasher
+
+    monkeypatch.setattr(Hasher, "__call__", lambda self, kind, value: value)
+    assert _multi(harness)["raw_identifiers_in_redis_keys"] > 0
+
+
+def test_multi_instance_eval_detects_a_gate_that_ignores_the_shared_count(monkeypatch, harness):
+    from app import shared_state
+
+    monkeypatch.setattr(shared_state, "_ACQUIRE_LUA", "redis.call('ZADD', KEYS[1], ARGV[1] + ARGV[3], ARGV[4]); return {1, 0}")
+    assert _multi(harness)["concurrency_overadmission"] > 0
+
+
+def test_multi_instance_eval_detects_a_release_that_frees_the_oldest_lease(monkeypatch, harness):
+    """The original Step 11 bug: release() freed the oldest slot instead of the caller's own."""
+    from app import shared_state
+
+    def oldest_first(self, lease):
+        self._s.call("concurrency", lambda: self._s.client.zpopmin(self._s.key("gate")))
+
+    monkeypatch.setattr(shared_state.RedisGate, "_on_release", oldest_first)
+    assert _multi(harness)["out_of_order_release_violations"] > 0

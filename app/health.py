@@ -30,6 +30,10 @@ def failing_components(app: FastAPI) -> list[str]:
     settings = get_settings()
     if limits is None:
         failures.append("limits")
+    elif limits.shared is not None:
+        # Rate limits, budgets and the concurrency gate all live in Redis in this mode.
+        if not limits.shared.check():
+            failures.append("shared_backend")
     elif settings.budgets_enabled and (limits.budget is None or not limits.budget.check()):
         failures.append("usage_db")
     if getattr(state, "rag", None) is None:

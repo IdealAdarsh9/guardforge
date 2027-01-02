@@ -18,6 +18,7 @@ import logging
 import time
 import uuid
 
+import anyio.to_thread
 from fastapi import HTTPException
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -184,15 +185,16 @@ class RateLimitMiddleware:
             state["caller"] = Caller(principal=principal, auth_failed=failed, ip=ip, identity_hash=hashed)
             state["identity"] = hashed
             if failed and limits.budget:
-                limits.budget.audit_event("auth_failed", hashed, _route_label(scope))
+                await _maybe_threaded(limits, limits.budget.audit_event, "auth_failed", hashed, _route_label(scope))
             if limits.rate is not None:
                 try:
-                    limits.rate.hit(bucket, identity)
+                    await _maybe_threaded(limits, limits.rate.hit, bucket, identity)
                 except RateLimited as exc:
                     state["outcome"] = "rate_limited"
                     telemetry.rate_limited(bucket)
                     if limits.budget:
-                        limits.budget.audit_event("rate_limited", hashed, _route_label(scope), bucket)
+                        await _maybe_threaded(
+                            limits, limits.budget.audit_event, "rate_limited", hashed, _route_label(scope), bucket)
                     return await _respond(
                         scope, receive, send, 429,
                         "Too many requests. Please slow down and try again later.",
@@ -204,6 +206,15 @@ class RateLimitMiddleware:
                 scope, receive, send, 503, "The service is temporarily unavailable. Please try again later."
             )
         await self.app(scope, receive, send)
+
+
+async def _maybe_threaded(limits: Limits, fn, *args):
+    """Run a limit check. The in-memory backend is a few microseconds and runs inline; the
+    Redis backend does network I/O, so it runs in a worker thread instead of blocking the
+    event loop for every other request. Contextvars (telemetry, request id) are copied."""
+    if limits.shared is not None:
+        return await anyio.to_thread.run_sync(fn, *args)
+    return fn(*args)
 
 
 def _route_label(scope: Scope) -> str:

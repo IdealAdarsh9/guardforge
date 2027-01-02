@@ -44,6 +44,9 @@ _APPROVAL_DECISIONS = frozenset({"approved", "rejected", "denied"})
 _STAGES = frozenset(
     {"auth", "input_security", "rag_retrieve", "rag_acl", "llm_request", "output_validation", "action"}
 )
+_BACKEND_OPERATIONS = frozenset({"rate_limit", "budget", "concurrency", "audit", "ping", "approvals"})
+_BACKEND_COMPONENTS = frozenset({"rate_limit", "budget", "concurrency"})
+_BACKEND_OUTCOMES = frozenset({"allowed", "rejected", "error"})
 _OBS_COMPONENTS = frozenset({"metrics", "tracing", "logging", "exporter"})
 _PII_ENTITIES = frozenset(
     {"EMAIL_ADDRESS", "PHONE_NUMBER", "PERSON", "CREDIT_CARD", "US_SSN", "IP_ADDRESS", "IBAN_CODE"}
@@ -91,6 +94,15 @@ class PromMetrics:
         self.uptime = Gauge(ns + "uptime_seconds", "Seconds since the application started.", registry=r)
         self.up = Gauge(ns + "up", "1 while the process is serving (liveness).", registry=r)
         self.ready = Gauge(ns + "ready", "1 when readiness checks pass, else 0.", registry=r)
+        # Shared backend (Redis) health and decisions. Bounded labels only.
+        self.backend_up = Gauge(ns + "shared_backend_up", "1 if the shared backend answered its last call, 0 if not (only with LIMITS_BACKEND=redis).", registry=r)
+        self.backend_breaker_open = Gauge(ns + "shared_backend_breaker_open", "1 while the circuit breaker is refusing to call the shared backend.", registry=r)
+        self.backend_errors = Counter(ns + "shared_backend_errors_total", "Failed shared-backend calls.", ["operation"], registry=r)
+        self.backend_duration = Histogram(ns + "shared_backend_duration_seconds", "Shared-backend call latency.", ["operation"], buckets=_LATENCY_BUCKETS, registry=r)
+        self.backend_decisions = Counter(ns + "shared_backend_decisions_total", "Limit decisions made in the shared backend.", ["component", "outcome"], registry=r)
+        self.backend_recoveries = Counter(ns + "shared_backend_recoveries_total", "Times the shared backend came back after a failure.", registry=r)
+        self.backend_breaker_opened = Counter(ns + "shared_backend_breaker_opened_total", "Times the circuit breaker opened.", registry=r)
+        self.backend_leases_expired = Counter(ns + "shared_backend_leases_expired_total", "Concurrency leases reclaimed after expiring (an instance died or a call overran).", registry=r)
         self.obs_errors = Counter(ns + "observability_errors_total", "Instrumentation failures that were contained.", ["component"], registry=r)
 
     def render(self, refresh: Callable[["PromMetrics"], None] | None = None) -> tuple[bytes, str]:
@@ -263,6 +275,34 @@ def approval_decision(decision: str) -> None:
 
 def rate_limited(bucket: str) -> None:
     _safely("metrics", lambda p: p.rate_limited.labels(_bounded(bucket, _BUCKETS)).inc())
+
+
+def backend_call(operation: str, seconds: float, *, ok: bool) -> None:
+    def record(p: PromMetrics) -> None:
+        op = _bounded(operation, _BACKEND_OPERATIONS)
+        if ok:
+            p.backend_duration.labels(op).observe(max(0.0, seconds))
+        else:
+            p.backend_errors.labels(op).inc()
+
+    _safely("metrics", record)
+
+
+def backend_decision(component: str, outcome: str) -> None:
+    _safely("metrics", lambda p: p.backend_decisions.labels(
+        _bounded(component, _BACKEND_COMPONENTS), _bounded(outcome, _BACKEND_OUTCOMES)).inc())
+
+
+def backend_recovered() -> None:
+    _safely("metrics", lambda p: p.backend_recoveries.inc())
+
+
+def backend_breaker_opened() -> None:
+    _safely("metrics", lambda p: p.backend_breaker_opened.inc())
+
+
+def backend_leases_expired(count: int) -> None:
+    _safely("metrics", lambda p: p.backend_leases_expired.inc(max(0, int(count))))
 
 
 def budget_rejected(scope: str) -> None:

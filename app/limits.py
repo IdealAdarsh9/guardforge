@@ -8,6 +8,8 @@ Three separate controls, each failing closed:
   limiting. Windows use a monotonic clock. The number of tracked identities is
   bounded; when the table is full, NEW identities are refused (never evicting an
   active one, so an attacker cannot reset someone else's counter).
+* With LIMITS_BACKEND=redis all three controls live in Redis instead (app/shared_state.py) and
+  are shared by every instance; the description below is the single-process default.
 * UsageBudget: per-day request and estimated-token budgets in SQLite, reserved
   atomically (BEGIN IMMEDIATE) before the model is called, never refunded.
 * LLMGate: a bounded, non-blocking limit on simultaneous model calls.
@@ -43,10 +45,9 @@ _MINUTE, _HOUR = 60.0, 3600.0
 # --- Storage/backend interfaces (the seam for a future shared implementation) ---------------
 #
 # Application code (app/middleware.py, app/main.py, app/health.py) talks only to these
-# three small interfaces through the `Limits` container. Today each has exactly one,
-# process-local or single-host implementation (below). A future step can add a shared
-# one (for example Redis) behind the same methods without touching business logic.
-# NOTHING here is distributed today, and nothing in this file claims otherwise.
+# three small interfaces through the `Limits` container. The implementations in this file are
+# process-local (memory) or single-host (SQLite); app/shared_state.py provides the Redis ones
+# behind the same methods, selected by LIMITS_BACKEND.
 
 
 class RateLimitBackend(Protocol):
@@ -84,9 +85,40 @@ class ConcurrencyBackend(Protocol):
     @property
     def in_flight(self) -> int: ...
 
-    def acquire(self) -> None: ...
+    def acquire(self) -> "Lease": ...
 
-    def release(self) -> None: ...
+    def release(self, lease: "Lease") -> None: ...
+
+
+class Lease:
+    """One admitted model call's concurrency slot. The holder releases exactly this lease.
+
+    Ownership is the handle itself, not a position in any shared queue, so requests that finish
+    in a different order from which they started each free their own slot. Releasing twice is
+    harmless (only the first call has an effect).
+    """
+
+    __slots__ = ("token", "_on_release", "_lock", "_released")
+
+    def __init__(self, token: str, on_release: Callable[["Lease"], None]):
+        self.token = token
+        self._on_release = on_release
+        self._lock = threading.Lock()
+        self._released = False
+
+    @property
+    def released(self) -> bool:
+        return self._released
+
+    def release(self) -> None:
+        with self._lock:
+            if self._released:
+                return
+            self._released = True  # marked first: a failing release is never retried twice
+        self._on_release(self)
+
+    def __repr__(self) -> str:  # never show the token
+        return f"Lease(released={self._released})"
 
 
 class RateLimited(Exception):
@@ -108,6 +140,10 @@ class BudgetUnavailable(Exception):
 
 class LLMBusy(Exception):
     """Too many model calls are already running."""
+
+
+class BackendUnavailable(Exception):
+    """The shared backend (Redis) cannot be used. Callers must DENY the request (fail closed)."""
 
 
 # --- Identity hashing --------------------------------------------------------------
@@ -453,13 +489,17 @@ class LLMGate:
         with self._lock:
             return self._in_flight
 
-    def acquire(self) -> None:
+    def acquire(self) -> Lease:
         with self._lock:
             if self._in_flight >= self._size:
                 raise LLMBusy
             self._in_flight += 1
+        return Lease(secrets.token_hex(8), self._free)
 
-    def release(self) -> None:
+    def release(self, lease: Lease) -> None:
+        lease.release()
+
+    def _free(self, lease: Lease) -> None:
         with self._lock:
             self._in_flight = max(0, self._in_flight - 1)
 
@@ -477,6 +517,7 @@ class Limits:
     budget: BudgetBackend | None  # None when disabled OR when the database failed to open
     budget_enabled: bool
     budget_failed: bool = False
+    shared: Any = None  # app.shared_state.SharedRedis when LIMITS_BACKEND=redis, else None
 
 
 def build_limits(
@@ -487,6 +528,8 @@ def build_limits(
     wall: Callable[[], float] = time.time,
 ) -> Limits:
     metrics = metrics or Metrics()
+    if settings.limits_backend == "redis":
+        return _build_shared_limits(settings, metrics, wall=wall)
     budget: UsageBudget | None = None
     failed = False
     if settings.budgets_enabled:
@@ -528,6 +571,51 @@ def build_limits(
         budget=budget,
         budget_enabled=settings.budgets_enabled,
         budget_failed=failed,
+    )
+
+
+def _build_shared_limits(settings: Settings, metrics: Metrics, *, wall: Callable[[], float]) -> Limits:
+    """All three controls in Redis. The connection is lazy: an unreachable Redis does not stop
+    the process from starting, it makes every limited request fail closed (503) and /ready
+    report not-ready until Redis answers."""
+    from app.shared_state import (  # local import: redis is only needed in this mode
+        RedisBudget, RedisGate, RedisRateLimiter, SharedRedis, lease_seconds,
+    )
+
+    shared = SharedRedis(settings, clock=wall)
+    hasher = Hasher(settings.log_hash_salt)  # validate_settings guarantees it is set in this mode
+    rate = None
+    if settings.rate_limit_enabled:
+        rate = RedisRateLimiter(
+            shared, hasher,
+            {
+                "user": (settings.rate_limit_user_per_minute, settings.rate_limit_user_per_hour),
+                "anon": (settings.rate_limit_anon_per_minute, settings.rate_limit_anon_per_hour),
+                "auth_fail": (settings.rate_limit_auth_fail_per_minute, settings.rate_limit_auth_fail_per_hour),
+            },
+            max_tracked=settings.rate_limit_max_tracked,
+        )
+    budget = None
+    if settings.budgets_enabled:
+        budget = RedisBudget(
+            shared,
+            BudgetLimits(
+                settings.budget_user_daily_requests, settings.budget_user_daily_tokens,
+                settings.budget_anon_daily_requests, settings.budget_anon_daily_tokens,
+                settings.budget_global_daily_requests, settings.budget_global_daily_tokens,
+            ),
+            salt=settings.log_hash_salt,
+            metrics=metrics,
+        )
+    return Limits(
+        settings=settings,
+        metrics=metrics,
+        hasher=hasher,
+        gate=RedisGate(shared, settings.llm_concurrency, lease_seconds(settings)),
+        rate=rate,
+        budget=budget,
+        budget_enabled=settings.budgets_enabled,
+        shared=shared,
     )
 
 

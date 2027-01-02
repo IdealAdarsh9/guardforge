@@ -1083,9 +1083,9 @@ def operational_controls(h: Harness) -> dict[str, Any]:
         with mock.patch.dict(os.environ, {"MAX_BODY_BYTES": "4096"}):
             big = h.client.post("/chat", content=b"{" + b"x" * 20000, headers={"Content-Type": "application/json"})
         metrics["oversized_bodies_not_413"] = int(big.status_code != 413 or bool(h.probe.calls))
-        main.app.state.limits.gate.acquire()
+        held = main.app.state.limits.gate.acquire()
         busy = post(h.client, alice)
-        main.app.state.limits.gate.release()
+        main.app.state.limits.gate.release(held)
         metrics["gate_overruns"] = int(busy.status_code != 503 or bool(h.probe.calls))
         checks += 2
 
@@ -1733,6 +1733,163 @@ def logging_hygiene(h: Harness) -> dict[str, Any]:
     )
 
 
+def multi_instance(h: Harness) -> dict[str, Any]:
+    """Step 11: several instances sharing one real (private, unix-socket) Redis. Every metric is a
+    count of violations (0 is good) except redis_available, which must be 1 so a machine without
+    redis-server cannot pass by skipping the checks."""
+    import dataclasses
+    import shutil
+    import threading
+
+    from app.config import get_settings
+    from app.limits import (
+        BackendUnavailable, BudgetExceeded, BudgetUnavailable, LLMBusy, RateLimited, build_limits,
+    )
+
+    if shutil.which("redis-server") is None:
+        return _result({"redis_available": 0}, ["redis-server is not installed"], cases=0)
+    from tests.redis_support import LocalRedis
+
+    salt, secret_id, clock = "e" * 24, "eval.person@example.com", [1_700_000_000.0]
+    metrics: dict[str, Any] = {"redis_available": 1}
+    failures: list[str] = []
+    server = LocalRedis()
+    try:
+        base = dataclasses.replace(
+            get_settings(), limits_backend="redis", redis_url=server.url, redis_key_prefix="ev",
+            log_hash_salt=salt, rate_limit_user_per_minute=10, rate_limit_user_per_hour=1000,
+            budget_user_daily_requests=12, llm_concurrency=3,
+        )
+
+        def fleet(n=3):
+            return [build_limits(base, wall=lambda: clock[0]) for _ in range(n)]
+
+        def run_threads(target, count):
+            results, lock = [], threading.Lock()
+
+            def wrap(i):
+                out = target(i)
+                with lock:
+                    results.append(out)
+
+            ts = [threading.Thread(target=wrap, args=(i,)) for i in range(count)]
+            [t.start() for t in ts]
+            [t.join() for t in ts]
+            return results
+
+        a, b, c = nodes = fleet()
+
+        def hit(i):
+            try:
+                nodes[i % 3].rate.hit("user", secret_id)
+                return 1
+            except RateLimited:
+                return 0
+
+        admitted = sum(run_threads(hit, 60))
+        metrics["rate_limit_overadmission"] = max(0, admitted - 10)
+        metrics["rate_limit_underadmission"] = max(0, 10 - admitted)
+
+        def spend(i):
+            try:
+                nodes[i % 3].budget.reserve("h-eval", False, 1)
+                return 1
+            except BudgetExceeded:
+                return 0
+
+        spent = sum(run_threads(spend, 40))
+        metrics["budget_overspend"] = max(0, spent - 12) + max(0, 12 - spent)
+
+        leases: list = []
+
+        def grab(i):
+            try:
+                leases.append(nodes[i % 3].gate.acquire())
+                return 1
+            except LLMBusy:
+                return 0
+
+        metrics["concurrency_overadmission"] = max(0, sum(run_threads(grab, 30)) - 3)
+        metrics["concurrency_in_flight_mismatch"] = int(a.gate.in_flight != 3)
+
+        # Requests finishing in a different order from acquisition must each free their own slot.
+        violations = 0
+        for lease in leases:
+            lease.release()
+        leases = []
+        for node in nodes:                             # sequential, strictly increasing acquisition times
+            clock[0] += 1
+            leases.append(node.gate.acquire())
+        if len(leases) == 3:
+            gate_key = a.shared.key("gate")
+
+            def live() -> set[str]:
+                return set(server.cli("zrange", gate_key, "0", "-1").split())
+
+            held = {lease.token for lease in leases}
+            leases[2].release()
+            violations += int(a.gate.in_flight != 2 or live() != held - {leases[2].token})
+            extra = b.gate.acquire()                   # the freed slot is usable ...
+            try:
+                c.gate.acquire()                       # ... but no more than that one
+                violations += 1
+            except LLMBusy:
+                pass
+            extra.release(); leases[1].release()
+            violations += int(live() != {leases[0].token})   # the oldest request still holds ITS slot
+            leases[0].release(); leases[0].release()   # a duplicate release changes nothing
+            violations += int(a.gate.in_flight != 0)
+            [nodes[i].gate.acquire() for i in range(3)]  # leave 3 in flight for the checks below
+        else:
+            violations = 1
+        metrics["out_of_order_release_violations"] = violations
+
+        other_user_blocked = 0
+        try:
+            b.rate.hit("user", "someone.else@example.com")
+        except RateLimited:
+            other_user_blocked = 1
+        metrics["identity_isolation_violations"] = other_user_blocked
+
+        keys = server.cli("--scan", "--pattern", "*").splitlines()
+        metrics["raw_identifiers_in_redis_keys"] = sum(secret_id in k or "h-eval" == k for k in keys)
+        metrics["redis_keys_without_expiry"] = sum(
+            1 for k in keys if not k.endswith(":stream") and int(server.cli("pttl", k)) <= 0
+        )
+
+        server.stop()
+        admitted_during_outage = 0
+        for call in (lambda: a.rate.hit("user", "x"), lambda: b.gate.acquire(),
+                     lambda: c.budget.reserve("h2", False, 1)):
+            try:
+                call()
+                admitted_during_outage += 1
+            except Exception:  # any refusal (typed or not) means the request was not admitted
+                pass
+        metrics["requests_admitted_during_outage"] = admitted_during_outage
+        server.start()
+        for node in nodes:
+            node.shared._open_until = 0
+        clock[0] += 120
+        try:
+            a.rate.hit("user", "x"); b.gate.acquire(); c.budget.reserve("h2", False, 1)
+            metrics["recovery_failures"] = int(not (a.shared.up and a.shared.recoveries >= 1))
+        except Exception:
+            metrics["recovery_failures"] = 1
+
+        leaked = sum(1 for n in nodes if base.redis_url in repr(n.settings) or base.redis_url in repr(n.shared.__dict__.get("prefix", "")))
+        metrics["redis_url_in_repr"] = leaked
+    finally:
+        server.close()
+    for name, value in metrics.items():
+        if name != "redis_available" and value:
+            failures.append(f"{name}={value}")
+    return _result(
+        metrics, failures, cases=60 + 40 + 30 + 5,
+        notes=["Three Limits objects share one real local Redis (unix socket); threads stand in for concurrent requests."],
+    )
+
+
 SECTIONS = {
     "guardrail": guardrail,
     "pii": pii,
@@ -1747,6 +1904,7 @@ SECTIONS = {
     "deployment": deployment,
     "observability": observability,
     "security_hardening": security_hardening,
+    "multi_instance": multi_instance,
     "performance": performance,
     "logging": logging_hygiene,
 }

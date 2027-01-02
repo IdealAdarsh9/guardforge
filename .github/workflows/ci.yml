@@ -23,11 +23,24 @@ jobs:
     env:
       PYTHONDONTWRITEBYTECODE: "1"
       PIP_DISABLE_PIP_VERSION_CHECK: "1"
+      # Step 11: the shared-state tests and the multi_instance evaluation run against a REAL
+      # local redis-server (unix socket, no network port). With this set, a missing binary
+      # FAILS the run instead of silently skipping those tests.
+      REQUIRE_REDIS_TESTS: "1"
     steps:
       - name: Check out the repository
         uses: actions/checkout@v4
         with:
           persist-credentials: false # the token is not left in the git config
+
+      # Only the binary is installed; the service is NOT started (each test starts its own
+      # private, throw-away instance). Nothing listens on the network.
+      - name: Install redis-server (for the multi-instance tests)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends redis-server
+          sudo systemctl disable --now redis-server || true
+          redis-server --version
 
       - name: Set up Python 3.12 (the version the README documents)
         uses: actions/setup-python@v5
@@ -47,6 +60,12 @@ jobs:
       # deselected (they would also skip themselves without RUN_LIVE_EVALS and a key).
       - name: Run the pytest suite
         run: python -m pytest -m "not live" -p no:cacheprovider -ra
+
+      # Step 11: the multi-instance tests again by name (two+ instances, one real Redis:
+      # shared limits/budgets/concurrency, outage and recovery, least-privilege ACL, compose checks).
+      - name: Run the multi-instance tests
+        if: ${{ !cancelled() }}
+        run: python -m pytest tests/test_shared_state.py tests/test_deploy_multi.py -p no:cacheprovider -q
 
       # Step 9: the observability tests again by name, so a failure is easy to spot. They are
       # in-process only: no Prometheus, collector or Alertmanager, and no credentials.
@@ -109,6 +128,14 @@ jobs:
       - name: Validate the compose file
         run: docker compose config --quiet
 
+      # Step 11: the Redis-backed multi-instance file (secrets are required, so give it
+      # obviously fake throw-away values just to validate the structure).
+      - name: Validate the multi-instance compose file
+        env:
+          REDIS_PASSWORD: ci-not-a-real-password-0123456789
+          LOG_HASH_SALT: ci-not-a-real-salt-0123456789abcdef
+        run: docker compose -f docker-compose.multi.yml config --quiet
+
       - name: Set up Python 3.12 (only to run the container tests; pytest is the only package needed)
         uses: actions/setup-python@v5
         with:
@@ -119,7 +146,10 @@ jobs:
           python -m pip install -r requirements.txt
           RUN_DOCKER_TESTS=1 python -m pytest tests/test_docker.py -p no:cacheprovider -ra
 
-  # Step 10: audit pinned Python dependencies for known vulnerabilities.
+  # Step 10: known-vulnerability check of the pinned Python dependencies. It needs network
+  # access to the public vulnerability databases and no secrets. It audits exactly what is
+  # pinned in requirements.txt (--no-deps: every transitive package is pinned there too).
+  # The spaCy model comes from GitHub releases, not PyPI, so it is not covered by this check.
   audit:
     name: Dependency vulnerability audit
     runs-on: ubuntu-latest
@@ -137,8 +167,8 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install pip-audit
+      - name: Install pip-audit (pinned)
         run: python -m pip install pip-audit==2.10.1
 
-      - name: Audit pinned dependencies
+      - name: Audit the pinned dependencies
         run: pip-audit -r requirements.txt --no-deps --disable-pip --strict
